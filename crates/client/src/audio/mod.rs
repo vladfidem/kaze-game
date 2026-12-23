@@ -132,16 +132,25 @@ impl AudioEngine {
             for event in events {
                 match *event {
                     SimEvent::Flap => state.play_flap(snapshot.wetness),
-                    SimEvent::GatePassed { clean, streak } => state.play_koto(clean, streak),
+                    SimEvent::GatePassed { clean, streak } => {
+                        let phrase = theory::koto_phrase(
+                            snapshot.day_phase,
+                            snapshot.stats.gates_passed,
+                            clean,
+                            streak,
+                        );
+                        state.play_koto_phrase(phrase, clean);
+                    }
+                    SimEvent::DayPhaseChanged => {
+                        let phrase = theory::day_phase_chord(snapshot.day_phase);
+                        state.play_koto_phrase(phrase, true);
+                    }
                     SimEvent::LanternBrush => state.play_furin(),
                     SimEvent::WaterSkim => state.play_water_skim(snapshot.crane.vx),
                     SimEvent::DriedByHeat => state.play_steam_dry(),
                     SimEvent::Crash => state.play_shishi_odoshi(false),
                     SimEvent::ZenBounce => state.play_shishi_odoshi(true),
-                    SimEvent::DiveStart
-                    | SimEvent::DiveRelease
-                    | SimEvent::WetnessChanged
-                    | SimEvent::DayPhaseChanged => {}
+                    SimEvent::DiveStart | SimEvent::DiveRelease | SimEvent::WetnessChanged => {}
                 }
             }
         }
@@ -302,60 +311,68 @@ mod web {
             let _ = AudioScheduledSourceNode::stop_with_when(&src, now + duration + 0.02);
         }
 
-        /// Plucked Japanese koto tone in Hirajoshi tuning.
-        pub(super) fn play_koto(&self, clean: bool, streak: u32) {
-            let freq = theory::koto_frequency_hz(clean, streak);
+        /// Plucked Japanese koto phrase supporting staggered grace chords and phase scales.
+        pub(super) fn play_koto_phrase(&self, phrase: theory::KotoPhrase, resonant: bool) {
             let now = self.ctx.current_time();
-            let decay = if clean { 0.92 } else { 0.52 };
-            let peak = if clean { 0.16 } else { 0.10 };
+            let decay = if resonant { 0.92 } else { 0.52 };
+            let base_peak = if resonant { 0.16 } else { 0.10 };
 
-            let Ok(filter) = self.ctx.create_biquad_filter() else {
-                return;
-            };
-            filter.set_type(BiquadFilterType::Lowpass);
-            let filter_start = if clean {
-                (freq * 4.5).clamp(1200.0, 5200.0)
-            } else {
-                1200.0
-            };
-            let _ = filter.frequency().set_value_at_time(filter_start, now);
-            let _ = filter
-                .frequency()
-                .exponential_ramp_to_value_at_time((freq * 1.4).max(280.0), now + decay * 0.65);
-            let _ = filter.q().set_value_at_time(1.1, now);
+            for note in phrase.as_slice() {
+                let start = now + note.delay_s;
+                let freq = note.freq_hz;
+                let peak = base_peak * note.gain_scale;
 
-            let Ok(env) = self.ctx.create_gain() else {
-                return;
-            };
-            let g = env.gain();
-            let _ = g.set_value_at_time(MIN_EXP_GAIN, now);
-            let _ = g.linear_ramp_to_value_at_time(peak, now + 0.006);
-            let _ = g.exponential_ramp_to_value_at_time(MIN_EXP_GAIN, now + decay);
+                let Ok(filter) = self.ctx.create_biquad_filter() else {
+                    continue;
+                };
+                filter.set_type(BiquadFilterType::Lowpass);
+                let filter_start = if resonant {
+                    (freq * 4.5).clamp(1200.0, 5200.0)
+                } else {
+                    1200.0
+                };
+                let _ = filter.frequency().set_value_at_time(filter_start, start);
+                let _ = filter.frequency().exponential_ramp_to_value_at_time(
+                    (freq * 1.4).max(280.0),
+                    start + decay * 0.65,
+                );
+                let _ = filter.q().set_value_at_time(1.1, start);
 
-            if filter.connect_with_audio_node(&env).is_err()
-                || env.connect_with_audio_node(&self.master_gain).is_err()
-            {
-                return;
-            }
+                let Ok(env) = self.ctx.create_gain() else {
+                    continue;
+                };
+                let g = env.gain();
+                let _ = g.set_value_at_time(MIN_EXP_GAIN, start);
+                let _ = g.linear_ramp_to_value_at_time(peak, start + 0.006);
+                let _ = g.exponential_ramp_to_value_at_time(MIN_EXP_GAIN, start + decay);
 
-            // Primary plucked string body (triangle).
-            if let Ok(osc) = self.make_osc_into(OscillatorType::Triangle, freq, &filter) {
-                let _ = osc.start_with_when(now);
-                let _ = AudioScheduledSourceNode::stop_with_when(&osc, now + decay + 0.03);
-            }
+                if filter.connect_with_audio_node(&env).is_err()
+                    || env.connect_with_audio_node(&self.master_gain).is_err()
+                {
+                    continue;
+                }
 
-            // Subtle detuned harmonic overtone (sine) for shimmering string resonance.
-            if let Ok(sub_gain) = self.ctx.create_gain() {
-                let _ = sub_gain
-                    .gain()
-                    .set_value_at_time(if clean { 0.36 } else { 0.20 }, now);
-                if sub_gain.connect_with_audio_node(&filter).is_ok() {
-                    if let Ok(overtone) =
-                        self.make_osc_into(OscillatorType::Sine, freq * 2.004, &sub_gain)
-                    {
-                        let _ = overtone.start_with_when(now);
-                        let _ =
-                            AudioScheduledSourceNode::stop_with_when(&overtone, now + decay + 0.03);
+                // Primary plucked string body (triangle).
+                if let Ok(osc) = self.make_osc_into(OscillatorType::Triangle, freq, &filter) {
+                    let _ = osc.start_with_when(start);
+                    let _ = AudioScheduledSourceNode::stop_with_when(&osc, start + decay + 0.03);
+                }
+
+                // Subtle detuned harmonic overtone (sine) for shimmering string resonance.
+                if let Ok(sub_gain) = self.ctx.create_gain() {
+                    let _ = sub_gain
+                        .gain()
+                        .set_value_at_time(if resonant { 0.36 } else { 0.20 }, start);
+                    if sub_gain.connect_with_audio_node(&filter).is_ok() {
+                        if let Ok(overtone) =
+                            self.make_osc_into(OscillatorType::Sine, freq * 2.004, &sub_gain)
+                        {
+                            let _ = overtone.start_with_when(start);
+                            let _ = AudioScheduledSourceNode::stop_with_when(
+                                &overtone,
+                                start + decay + 0.03,
+                            );
+                        }
                     }
                 }
             }

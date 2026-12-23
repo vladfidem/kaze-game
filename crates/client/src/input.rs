@@ -190,4 +190,29 @@ mod tests {
         assert_eq!(stepper.tick_at(20.0), 0);
         assert_eq!(stepper.tick_at(20.0 + FIXED_DT_S * 2.0), 2);
     }
+
+    #[test]
+    fn fixed_stepper_alpha_tracks_sub_tick_remainder() {
+        let mut stepper = FixedStepper::new();
+        assert_eq!(stepper.alpha(), 0.0);
+
+        // Advance by half a tick: 0 ticks executed, alpha ~= 0.5.
+        assert_eq!(stepper.advance_by(FIXED_DT_S * 0.5), 0);
+        assert!(
+            (stepper.alpha() - 0.5).abs() < 1e-4,
+            "expected alpha ~0.5, got {}",
+            stepper.alpha()
+        );
+
+        // Advance by 1.25 more ticks: total 1.75 -> executes 1 tick, alpha ~= 0.75.
+        assert_eq!(stepper.advance_by(FIXED_DT_S * 1.25), 1);
+        assert!(
+            (stepper.alpha() - 0.75).abs() < 1e-4,
+            "expected alpha ~0.75, got {}",
+            stepper.alpha()
+        );
+
+        stepper.reset();
+        assert_eq!(stepper.alpha(), 0.0);
+    }
 }
