@@ -64,6 +64,16 @@ fn viewport_physical_size() -> Option<(u32, u32)> {
     Some(((width * dpr).round() as u32, (height * dpr).round() as u32))
 }
 
+pub fn resolve_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    let base = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits.clone());
+    if base.check_limits(adapter_limits) {
+        base
+    } else {
+        log::info!("adapter limits are below WebGL2 defaults; using adapter limits");
+        adapter_limits.clone()
+    }
+}
+
 fn initial_surface_size(window: &Window) -> (u32, u32) {
     #[cfg(target_arch = "wasm32")]
     if let Some(size) = viewport_physical_size() {
@@ -92,7 +102,7 @@ impl Renderer {
             return Err(format!("adapter does not support surface ({label})"));
         }
 
-        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        let limits = resolve_required_limits(&adapter.limits());
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -502,5 +512,22 @@ mod tests {
         assert!(srgb.r < non_srgb.r);
         assert!(srgb.g < non_srgb.g);
         assert!(srgb.b < non_srgb.b);
+    }
+
+    #[test]
+    fn resolve_required_limits_handles_swiftshader_max_color_attachments() {
+        let mut swiftshader = wgpu::Limits::downlevel_webgl2_defaults();
+        swiftshader.max_color_attachments = 6;
+        let resolved = resolve_required_limits(&swiftshader);
+        assert!(resolved.check_limits(&swiftshader));
+        assert_eq!(resolved.max_color_attachments, 6);
+
+        let capable = wgpu::Limits::default();
+        let resolved_capable = resolve_required_limits(&capable);
+        assert!(resolved_capable.check_limits(&capable));
+        assert_eq!(
+            resolved_capable.max_texture_dimension_2d,
+            capable.max_texture_dimension_2d
+        );
     }
 }
