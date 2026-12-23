@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use kaze_core::{GameMode, InputState, Simulation};
 use winit::application::ApplicationHandler;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
@@ -46,31 +47,50 @@ struct Renderer {
     configured: bool,
 }
 
+#[cfg(target_arch = "wasm32")]
+fn viewport_physical_size() -> Option<(u32, u32)> {
+    let win = web_sys::window()?;
+    let dpr = win.device_pixel_ratio();
+    let dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let width = win.inner_width().ok()?.as_f64()?;
+    let height = win.inner_height().ok()?.as_f64()?;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(((width * dpr).round() as u32, (height * dpr).round() as u32))
+}
+
+fn initial_surface_size(window: &Window) -> (u32, u32) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(size) = viewport_physical_size() {
+        return size;
+    }
+
+    let size = window.inner_size();
+    (size.width, size.height)
+}
+
 impl Renderer {
-    async fn init_with_backends(
+    async fn finish_init(
         window: Arc<Window>,
-        backends: wgpu::Backends,
+        surface: wgpu::Surface<'static>,
+        adapter: wgpu::Adapter,
+        label: &str,
     ) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
-
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|err| format!("failed to create wgpu surface ({backends:?}): {err}"))?;
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .ok_or_else(|| format!("no compatible wgpu adapter found ({backends:?})"))?;
-
         let info = adapter.get_info();
-        log::info!("wgpu adapter selected: {} ({:?})", info.name, info.backend);
+        log::info!(
+            "wgpu adapter selected ({label}): {} ({:?})",
+            info.name,
+            info.backend
+        );
+
+        if !adapter.is_surface_supported(&surface) {
+            return Err(format!("adapter does not support surface ({label})"));
+        }
 
         let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
         let (device, queue) = adapter
@@ -84,7 +104,7 @@ impl Renderer {
                 None,
             )
             .await
-            .map_err(|err| format!("failed to request wgpu device ({backends:?}): {err}"))?;
+            .map_err(|err| format!("failed to request wgpu device ({label}): {err}"))?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -112,29 +132,27 @@ impl Renderer {
             .copied()
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
 
-        let size = window.inner_size();
+        let (width, height) = initial_surface_size(&window);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width,
-            height: size.height,
+            width,
+            height,
             present_mode,
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
 
-        let configured = size.width > 0 && size.height > 0;
+        let configured = width > 0 && height > 0;
         if configured {
             surface.configure(&device, &config);
         }
 
         let clear_color = washi_clear_color(format);
         log::info!(
-            "wgpu surface ready: {format:?} (srgb={}), {}x{}, configured={configured}",
-            format.is_srgb(),
-            size.width,
-            size.height
+            "wgpu surface ready: {format:?} (srgb={}), {width}x{height}, configured={configured}",
+            format.is_srgb()
         );
 
         Ok(Self {
@@ -147,17 +165,57 @@ impl Renderer {
         })
     }
 
+    async fn init_with_backends(
+        window: Arc<Window>,
+        backends: wgpu::Backends,
+    ) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|err| format!("failed to create wgpu surface ({backends:?}): {err}"))?;
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| format!("no compatible wgpu adapter found ({backends:?})"))?;
+
+        Self::finish_init(window, surface, adapter, &format!("{backends:?}")).await
+    }
+
     async fn new(window: Arc<Window>) -> Result<Self, String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let preferred = wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL;
-            match Self::init_with_backends(window.clone(), preferred).await {
-                Ok(renderer) => Ok(renderer),
-                Err(first_err) => {
-                    log::warn!("{first_err}; retrying with WebGL2 backend");
-                    Self::init_with_backends(window, wgpu::Backends::GL).await
-                }
+            // Probe WebGPU adapter with compatible_surface: None BEFORE calling
+            // create_surface so #kaze-canvas is not locked to a WebGPU context
+            // when navigator.gpu exists but requestAdapter() returns null.
+            let webgpu_instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::BROWSER_WEBGPU,
+                ..Default::default()
+            });
+            if let Some(adapter) = webgpu_instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                })
+                .await
+            {
+                let surface = webgpu_instance
+                    .create_surface(window.clone())
+                    .map_err(|err| format!("failed to create WebGPU surface: {err}"))?;
+                return Self::finish_init(window, surface, adapter, "WebGPU").await;
             }
+
+            log::info!("no WebGPU adapter available; using WebGL2 backend");
+            Self::init_with_backends(window, wgpu::Backends::GL).await
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -258,9 +316,10 @@ impl App {
     }
 
     fn build_window_attributes(&self) -> WindowAttributes {
-        let attrs = Window::default_attributes()
-            .with_title(self.locale.strings().title)
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        let attrs = Window::default_attributes().with_title(self.locale.strings().title);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let attrs = attrs.with_inner_size(LogicalSize::new(1280.0, 720.0));
 
         #[cfg(target_arch = "wasm32")]
         let attrs = {
@@ -325,8 +384,8 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::RendererReady(Ok(mut renderer)) => {
                 self.initializing = false;
                 if let Some(window) = &self.window {
-                    let size = window.inner_size();
-                    renderer.resize(size.width, size.height);
+                    let (width, height) = initial_surface_size(window);
+                    renderer.resize(width, height);
                     window.request_redraw();
                 }
                 self.renderer = Some(renderer);
