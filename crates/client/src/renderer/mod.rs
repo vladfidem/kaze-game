@@ -17,16 +17,22 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::audio::AudioEngine;
 use crate::i18n::Locale;
 use crate::input::{FixedStepper, InputController};
+use crate::leaderboard::{
+    compute_ema_markers, encode_base64, project_ema_markers, EmaMarker, LeaderboardState,
+    ProjectedEma, RunSubmission, MAX_REPLAY_B64_CHARS,
+};
 use crate::meshes::math::Vec3;
 use crate::meshes::{build_diorama_mesh, SceneMesh, Vertex3D};
-use crate::ui::{HudHandle, UiCommand};
+use crate::storage::{
+    current_utc_date, load_profile, route_seed, save_profile, PlayerProfile, RouteKind,
+};
+use crate::ui::{HudHandle, HudState, UiCommand};
 use effects::VisualEffects;
 use palette::srgb_rgb_to_color;
 
 pub use palette::{srgb_to_linear, washi_clear_color, WASHI_CREAM_SRGB};
 
 const INITIAL_VERTEX_CAPACITY: usize = 4096;
-const DEFAULT_SEED: u64 = 42;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
 #[cfg(target_arch = "wasm32")]
@@ -702,14 +708,22 @@ impl Renderer {
         &mut self,
         snapshot: &WorldSnapshot,
         fx: &VisualEffects,
-    ) -> Result<(), wgpu::SurfaceError> {
+        ema_markers: &[EmaMarker],
+    ) -> Result<Option<effects::CameraRig>, wgpu::SurfaceError> {
         if !self.configured || self.depth_view.is_none() {
-            return Ok(());
+            return Ok(None);
         }
 
         let rig = fx.camera_rig(self.config.width, self.config.height);
         let pal = fx.palette();
-        build_diorama_mesh(snapshot, fx, &rig, self.is_srgb, &mut self.mesh_scratch);
+        build_diorama_mesh(
+            snapshot,
+            fx,
+            &rig,
+            ema_markers,
+            self.is_srgb,
+            &mut self.mesh_scratch,
+        );
 
         if !self.mesh_scratch.opaque.is_empty() {
             self.ensure_opaque_capacity(self.mesh_scratch.opaque.len());
@@ -850,7 +864,7 @@ impl Renderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-        Ok(())
+        Ok(Some(rig))
     }
 }
 
@@ -899,8 +913,20 @@ struct App {
     frame_events: Vec<SimEvent>,
     last_frame_ms: Option<f64>,
     mode: GameMode,
+    route: RouteKind,
+    today_utc: String,
+    run_counter: u64,
+    run_recorded: bool,
+    run_submitted: bool,
+    zen_ticks_unsaved: u64,
     seed: u64,
     locale: Locale,
+    profile: PlayerProfile,
+    leaderboard: LeaderboardState,
+    leaderboard_open: bool,
+    paused_before_lb: bool,
+    ema_markers: Vec<EmaMarker>,
+    projected_ema: Vec<ProjectedEma>,
     paused: bool,
     input: InputController,
     stepper: FixedStepper,
@@ -915,8 +941,15 @@ impl App {
         let locale = Locale::En;
 
         let reduced_motion = query_prefers_reduced_motion();
+        let today_utc = current_utc_date();
+        let mut profile = load_profile();
+        profile.rollover_daily(&today_utc);
+        let leaderboard = LeaderboardState::new();
+
         let mode = GameMode::Classic;
-        let seed = DEFAULT_SEED;
+        let route = RouteKind::Endless;
+        let run_counter = 0u64;
+        let seed = route_seed(route, &today_utc, run_counter);
         let sim = Simulation::new(seed, mode);
         let prev_snapshot = sim.snapshot();
         let mut fx = VisualEffects::new(reduced_motion);
@@ -935,8 +968,20 @@ impl App {
             frame_events: Vec::with_capacity(16),
             last_frame_ms: None,
             mode,
+            route,
+            today_utc,
+            run_counter,
+            run_recorded: false,
+            run_submitted: false,
+            zen_ticks_unsaved: 0,
             seed,
             locale,
+            profile,
+            leaderboard,
+            leaderboard_open: false,
+            paused_before_lb: false,
+            ema_markers: Vec::new(),
+            projected_ema: Vec::new(),
             paused: false,
             input: InputController::new(),
             stepper: FixedStepper::new(),
@@ -944,14 +989,88 @@ impl App {
         }
     }
 
+    fn flush_zen_progress(&mut self) {
+        if self.mode != GameMode::Zen || self.run_recorded {
+            return;
+        }
+        let snap = self.sim.snapshot();
+        if snap.stats.gates_passed > 0 || snap.stats.distance >= 1.0 || self.zen_ticks_unsaved > 0 {
+            self.profile.record_run(
+                GameMode::Zen,
+                false,
+                &self.today_utc,
+                &snap.stats,
+                snap.score,
+            );
+            self.profile.record_zen_ticks(self.zen_ticks_unsaved);
+            self.zen_ticks_unsaved = 0;
+            self.run_recorded = true;
+            save_profile(&self.profile);
+        }
+    }
+
+    fn maybe_submit_classic_run(&mut self, snapshot: &WorldSnapshot) {
+        if self.run_submitted || snapshot.mode != GameMode::Classic || snapshot.active {
+            return;
+        }
+        if snapshot.score == 0 || self.leaderboard.api_base_url.is_none() {
+            return;
+        }
+        let Some(player_name) = self.profile.name.clone() else {
+            return;
+        };
+        let replay_b64 = {
+            let encoded = encode_base64(&self.sim.replay_log().encode_bytes());
+            if encoded.len() <= MAX_REPLAY_B64_CHARS {
+                Some(encoded)
+            } else {
+                None
+            }
+        };
+        let is_daily = self.route == RouteKind::Daily;
+        let submission = RunSubmission {
+            mode: "classic".to_string(),
+            player_name,
+            route_type: self.route.as_str().to_string(),
+            route_date: if is_daily {
+                Some(self.today_utc.clone())
+            } else {
+                None
+            },
+            seed: self.seed.to_string(),
+            score: snapshot.score,
+            clean_gates: snapshot.stats.clean_passes,
+            best_streak: snapshot.stats.best_streak,
+            distance: snapshot.stats.distance,
+            max_speed: snapshot.stats.max_speed,
+            elapsed_ticks: snapshot.tick,
+            replay_b64,
+        };
+        self.run_submitted = true;
+        self.leaderboard.submit_run(submission);
+    }
+
     fn restart(&mut self, mode: GameMode) {
+        self.flush_zen_progress();
+        self.today_utc = current_utc_date();
+        self.profile.rollover_daily(&self.today_utc);
         self.mode = mode;
-        self.seed = self.seed.wrapping_add(1);
+        self.run_counter = self.run_counter.wrapping_add(1);
+        self.seed = if self.mode == GameMode::Classic {
+            route_seed(self.route, &self.today_utc, self.run_counter)
+        } else {
+            route_seed(RouteKind::Endless, &self.today_utc, self.run_counter)
+        };
         self.sim.reset(self.seed, self.mode);
         let snap = self.sim.snapshot();
         self.prev_snapshot = snap.clone();
         self.fx.reset(&snap);
+        self.run_recorded = false;
+        self.run_submitted = false;
+        self.zen_ticks_unsaved = 0;
         self.paused = false;
+        self.leaderboard_open = false;
+        self.paused_before_lb = false;
         self.audio.set_paused(false);
         self.input.reset();
         self.stepper.reset();
@@ -966,7 +1085,48 @@ impl App {
         self.restart(next);
     }
 
+    fn toggle_route(&mut self) {
+        if self.mode != GameMode::Classic {
+            return;
+        }
+        self.route = self.route.toggle();
+        self.restart(GameMode::Classic);
+    }
+
+    fn open_leaderboard(&mut self) {
+        if self.leaderboard_open {
+            return;
+        }
+        self.today_utc = current_utc_date();
+        self.profile.rollover_daily(&self.today_utc);
+        self.paused_before_lb = self.paused;
+        self.leaderboard_open = true;
+        self.paused = true;
+        self.audio.set_paused(true);
+        self.input.reset();
+        self.stepper.reset();
+        self.last_frame_ms = None;
+        self.leaderboard
+            .request_refresh(self.leaderboard.tab, &self.today_utc);
+    }
+
+    fn close_leaderboard(&mut self) {
+        if !self.leaderboard_open {
+            return;
+        }
+        self.leaderboard_open = false;
+        self.paused = self.paused_before_lb;
+        self.audio.set_paused(self.paused);
+        self.input.reset();
+        self.stepper.reset();
+        self.last_frame_ms = None;
+    }
+
     fn toggle_pause(&mut self) {
+        if self.leaderboard_open {
+            self.close_leaderboard();
+            return;
+        }
         if !self.sim.snapshot().active {
             return;
         }
@@ -1001,6 +1161,10 @@ impl App {
                     self.audio.unlock_on_gesture();
                     self.toggle_mode();
                 }
+                UiCommand::ToggleRoute => {
+                    self.audio.unlock_on_gesture();
+                    self.toggle_route();
+                }
                 UiCommand::ToggleLocale => {
                     self.audio.unlock_on_gesture();
                     self.toggle_locale();
@@ -1009,17 +1173,42 @@ impl App {
                     self.audio.unlock_on_gesture();
                     self.toggle_pause();
                 }
+                UiCommand::OpenLeaderboard => {
+                    self.audio.unlock_on_gesture();
+                    self.open_leaderboard();
+                }
+                UiCommand::CloseLeaderboard => {
+                    self.close_leaderboard();
+                }
+                UiCommand::SelectLeaderboardTab(tab) => {
+                    self.leaderboard.set_tab(tab);
+                    self.leaderboard.request_refresh(tab, &self.today_utc);
+                }
+                UiCommand::SavePlayerName(raw) => {
+                    if self.profile.set_name(&raw).is_some() {
+                        save_profile(&self.profile);
+                        let snap = self.sim.snapshot();
+                        self.maybe_submit_classic_run(&snap);
+                    }
+                }
+                UiCommand::DismissNamePrompt => {
+                    self.profile.dismiss_name_prompt();
+                    save_profile(&self.profile);
+                }
                 UiCommand::Restart => {
                     self.audio.unlock_on_gesture();
                     self.restart(self.mode);
                 }
                 UiCommand::RestartIfInactive => {
-                    self.audio.unlock_on_gesture();
-                    if !self.sim.snapshot().active {
+                    if !self.leaderboard_open && !self.sim.snapshot().active {
+                        self.audio.unlock_on_gesture();
                         self.restart(self.mode);
                     }
                 }
                 UiCommand::FlapPress => {
+                    if self.leaderboard_open {
+                        continue;
+                    }
                     self.audio.unlock_on_gesture();
                     if !self.sim.snapshot().active {
                         self.restart(self.mode);
@@ -1195,8 +1384,8 @@ impl ApplicationHandler<AppEvent> for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
-                    self.audio.unlock_on_gesture();
-                    if !self.paused && self.sim.snapshot().active {
+                    if !self.leaderboard_open && !self.paused && self.sim.snapshot().active {
+                        self.audio.unlock_on_gesture();
                         self.input.press(self.clock.now_ms());
                     }
                 }
@@ -1204,8 +1393,8 @@ impl ApplicationHandler<AppEvent> for App {
             },
             WindowEvent::Touch(touch) => match touch.phase {
                 TouchPhase::Started => {
-                    self.audio.unlock_on_gesture();
-                    if !self.paused && self.sim.snapshot().active {
+                    if !self.leaderboard_open && !self.paused && self.sim.snapshot().active {
+                        self.audio.unlock_on_gesture();
                         self.input.press(self.clock.now_ms());
                     }
                 }
@@ -1214,6 +1403,7 @@ impl ApplicationHandler<AppEvent> for App {
             },
             WindowEvent::RedrawRequested => {
                 self.drain_ui_commands();
+                self.leaderboard.poll_outcomes(&self.today_utc);
                 self.fx.set_reduced_motion(query_prefers_reduced_motion());
 
                 let now_ms = self.clock.now_ms();
@@ -1230,10 +1420,27 @@ impl ApplicationHandler<AppEvent> for App {
                         let input = self.input.next_input(now_ms);
                         let evs = self.sim.step(input);
                         self.frame_events.extend(evs);
+                        if self.mode == GameMode::Zen {
+                            self.zen_ticks_unsaved = self.zen_ticks_unsaved.saturating_add(1);
+                        }
                     }
                 }
 
                 let snapshot = self.sim.snapshot();
+                if snapshot.mode == GameMode::Classic && !snapshot.active && !self.run_recorded {
+                    self.run_recorded = true;
+                    let is_daily = self.route == RouteKind::Daily;
+                    self.profile.record_run(
+                        GameMode::Classic,
+                        is_daily,
+                        &self.today_utc,
+                        &snapshot.stats,
+                        snapshot.score,
+                    );
+                    save_profile(&self.profile);
+                    self.maybe_submit_classic_run(&snapshot);
+                }
+
                 if !self.paused {
                     self.fx.update(&snapshot, &self.frame_events, frame_dt_s);
                 }
@@ -1246,9 +1453,19 @@ impl ApplicationHandler<AppEvent> for App {
                     interpolate_snapshot(&self.prev_snapshot, &snapshot, self.stepper.alpha())
                 };
 
+                self.ema_markers = compute_ema_markers(
+                    &render_snapshot,
+                    &self.profile,
+                    self.route,
+                    &self.today_utc,
+                    self.leaderboard.entries_for_route(self.route),
+                    self.locale.strings().your_best_marker,
+                );
+
+                let mut active_rig = None;
                 if let Some(renderer) = &mut self.renderer {
-                    match renderer.render(&render_snapshot, &self.fx) {
-                        Ok(()) => {}
+                    match renderer.render(&render_snapshot, &self.fx, &self.ema_markers) {
+                        Ok(rig) => active_rig = rig,
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(window) = &self.window {
                                 let size = window.inner_size();
@@ -1271,15 +1488,35 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
 
+                if let Some(rig) = active_rig {
+                    self.projected_ema = project_ema_markers(&self.ema_markers, &rig);
+                } else {
+                    self.projected_ema.clear();
+                }
+
                 if let Some(hud) = &self.hud {
-                    hud.sync(
-                        &snapshot,
-                        self.locale,
-                        self.paused,
-                        self.audio.is_muted(),
-                        self.audio.is_unlocked(),
-                        self.fx.reduced_motion(),
+                    let display_entries = self.leaderboard.display_entries(
+                        &self.profile,
+                        &self.today_utc,
+                        self.locale.strings().your_best_marker,
                     );
+                    hud.sync(&HudState {
+                        snapshot: &snapshot,
+                        locale: self.locale,
+                        route: self.route,
+                        today_utc: &self.today_utc,
+                        profile: &self.profile,
+                        paused: self.paused,
+                        muted: self.audio.is_muted(),
+                        audio_unlocked: self.audio.is_unlocked(),
+                        reduced_motion: self.fx.reduced_motion(),
+                        leaderboard_open: self.leaderboard_open,
+                        leaderboard_tab: self.leaderboard.tab,
+                        leaderboard_offline: self.leaderboard.offline,
+                        leaderboard_entries: &display_entries,
+                        ema_count: self.ema_markers.len(),
+                        projected_ema: &self.projected_ema,
+                    });
                 }
             }
             _ => {}

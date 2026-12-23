@@ -1,8 +1,10 @@
 pub mod audio;
 pub mod i18n;
 pub mod input;
+pub mod leaderboard;
 pub mod meshes;
 pub mod renderer;
+pub mod storage;
 pub mod ui;
 
 pub fn run() {

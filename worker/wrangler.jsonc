@@ -1,0 +1,24 @@
+{
+  "name": "kaze-leaderboard",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-23",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kaze-leaderboard",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.01
+    }
+  }
+}

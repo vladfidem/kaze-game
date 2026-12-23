@@ -7,9 +7,11 @@ use kaze_core::{
 };
 
 use self::math::Vec3;
+use crate::leaderboard::{EmaMarker, EMA_Z};
 use crate::renderer::effects::{CameraRig, VisualEffects};
 use crate::renderer::palette::{
-    hex_to_srgb_rgb, srgb_rgb_to_color, wet_paper_rgb, DioramaPalette, SUMI_INK,
+    hex_to_srgb_rgb, srgb_rgb_to_color, wet_paper_rgb, DioramaPalette, EMA_CEDAR, SUMI_INK,
+    WASHI_SURFACE,
 };
 
 /// 3D diorama vertex layout shared between `meshes` and `diorama.wgsl`.
@@ -574,6 +576,7 @@ pub fn build_diorama_mesh(
     snapshot: &WorldSnapshot,
     fx: &VisualEffects,
     rig: &CameraRig,
+    ema_markers: &[EmaMarker],
     is_srgb: bool,
     mesh: &mut SceneMesh,
 ) {
@@ -604,10 +607,131 @@ pub fn build_diorama_mesh(
     // ---------------------------------------------------------------------
     build_layer3_gameplay(snapshot, &pal, time_s, vis_min_x, vis_max_x, is_srgb, mesh);
 
+    // Wooden *ema* plaques marking personal-best & rival gates in Layer 3.
+    build_ema_markers(ema_markers, &pal, time_s, is_srgb, mesh);
+
     // ---------------------------------------------------------------------
     // LAYER 5 (z = +2.6..+4.2): Foreground pine boughs & drifting petals/fireflies
     // ---------------------------------------------------------------------
     build_layer5_foreground(fx, &pal, time_s, vis_min_x, vis_max_x, is_srgb, mesh);
+}
+
+/// Builds small authentic 3D wooden *ema* cedar plaques hanging on vermilion cords in Layer 3.
+fn build_ema_markers(
+    markers: &[EmaMarker],
+    pal: &DioramaPalette,
+    time_s: f32,
+    is_srgb: bool,
+    mesh: &mut SceneMesh,
+) {
+    if markers.is_empty() {
+        return;
+    }
+    let mut op = MeshWriter::new(&mut mesh.opaque, is_srgb);
+    let cedar_base = hex_to_srgb_rgb(EMA_CEDAR);
+    let washi_hi = hex_to_srgb_rgb(WASHI_SURFACE);
+    let cedar_rgb = [
+        cedar_base[0] * 0.88 + washi_hi[0] * 0.12,
+        cedar_base[1] * 0.88 + washi_hi[1] * 0.12,
+        cedar_base[2] * 0.88 + washi_hi[2] * 0.12,
+    ];
+    let roof_c = op.col(hex_to_srgb_rgb(SUMI_INK), 1.0);
+    let rim_c = op.col(
+        [
+            cedar_base[0] * 0.72,
+            cedar_base[1] * 0.68,
+            cedar_base[2] * 0.62,
+        ],
+        1.0,
+    );
+    let cord_c = op.col(pal.torii, 1.0);
+    let mat = [0.06, 0.14, 0.0, 0.0];
+    let mat_cord = [0.12, 0.10, 0.0, 0.0];
+
+    for marker in markers {
+        let sway = (time_s * 1.35 + marker.gate_index as f32 * 0.9).sin() * 0.06;
+        let cx = marker.world_x + sway * 0.45;
+        let cy = marker.world_y;
+        let z = EMA_Z;
+        let hw = 0.56;
+        let body_h = 0.42;
+        let ridge_h = 0.24;
+        let depth = 0.06;
+        let y_bot = cy - body_h * 0.5;
+        let y_eave = cy + body_h * 0.5;
+        let y_peak = y_eave + ridge_h;
+        let plaque_c = if marker.is_personal_best {
+            op.col(cedar_rgb, 1.0)
+        } else {
+            op.col(cedar_base, 1.0)
+        };
+
+        // Front & back pentagonal cedar plaque face.
+        let z_f = z + depth * 0.5;
+        let z_b = z - depth * 0.5;
+        let bl = Vec3::new(cx - hw, y_bot, z_f);
+        let br = Vec3::new(cx + hw, y_bot, z_f);
+        let er = Vec3::new(cx + hw, y_eave, z_f);
+        let pk = Vec3::new(cx, y_peak, z_f);
+        let el = Vec3::new(cx - hw, y_eave, z_f);
+        op.quad(bl, br, er, el, plaque_c, mat);
+        op.tri(el, er, pk, plaque_c, mat);
+
+        let bbl = Vec3::new(cx - hw, y_bot, z_b);
+        let bbr = Vec3::new(cx + hw, y_bot, z_b);
+        let ber = Vec3::new(cx + hw, y_eave, z_b);
+        let bpk = Vec3::new(cx, y_peak, z_b);
+        let bel = Vec3::new(cx - hw, y_eave, z_b);
+        op.quad(bbr, bbl, bel, ber, rim_c, mat);
+        op.tri(ber, bel, bpk, rim_c, mat);
+
+        // Cedar edge bevels.
+        op.quad(bbl, bbr, br, bl, rim_c, mat);
+        op.quad(bbr, ber, er, br, rim_c, mat);
+        op.quad(bl, el, bel, bbl, rim_c, mat);
+
+        // Subtle dark-wood gabled roof cap overhanging the plaque.
+        let overhang = 0.08;
+        let cap_h = 0.05;
+        op.prism_segment(
+            Vec3::new(cx - hw - overhang, y_eave - 0.02, z),
+            Vec3::new(cx, y_peak + cap_h, z),
+            0.055,
+            0.055,
+            4,
+            roof_c,
+            mat,
+        );
+        op.prism_segment(
+            Vec3::new(cx + hw + overhang, y_eave - 0.02, z),
+            Vec3::new(cx, y_peak + cap_h, z),
+            0.055,
+            0.055,
+            4,
+            roof_c,
+            mat,
+        );
+
+        // Vermilion hanging cord looped above the apex (with delicate brass knot feel).
+        let anchor = Vec3::new(marker.world_x, y_peak + 0.56, z);
+        let hole = Vec3::new(cx, y_peak - 0.02, z);
+        op.prism_segment(anchor, hole, 0.020, 0.020, 5, cord_c, mat_cord);
+        op.box_3d(
+            Vec3::new(cx - 0.045, y_peak + 0.05, z - 0.045),
+            Vec3::new(cx + 0.045, y_peak + 0.12, z + 0.045),
+            cord_c,
+            mat_cord,
+        );
+        if marker.is_personal_best {
+            // Warm subtle vermilion bottom trim seal on personal-best plaque.
+            op.box_3d(
+                Vec3::new(cx - hw * 0.85, y_bot + 0.04, z_f + 0.005),
+                Vec3::new(cx + hw * 0.85, y_bot + 0.08, z_f + 0.02),
+                cord_c,
+                mat_cord,
+            );
+        }
+    }
 }
 
 fn build_layer1_sky_and_mountains(
@@ -2089,7 +2213,7 @@ mod tests {
         let rig = fx.camera_rig(1280, 720);
 
         let mut mesh = SceneMesh::default();
-        build_diorama_mesh(&snap, &fx, &rig, true, &mut mesh);
+        build_diorama_mesh(&snap, &fx, &rig, &[], true, &mut mesh);
 
         assert!(
             !mesh.opaque.is_empty(),
@@ -2122,7 +2246,7 @@ mod tests {
         let rig = fx.camera_rig(390, 844);
 
         let mut mesh = SceneMesh::default();
-        build_diorama_mesh(&snap, &fx, &rig, true, &mut mesh);
+        build_diorama_mesh(&snap, &fx, &rig, &[], true, &mut mesh);
 
         let max_water_z = mesh
             .opaque
