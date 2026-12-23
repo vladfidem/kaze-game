@@ -387,15 +387,57 @@ impl<'a> MeshWriter<'a> {
         }
     }
 
-    /// Smooth multi-segment rounded rolling ukiyo-e ridge curve.
+    fn lerp_col(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+        let u = t.clamp(0.0, 1.0);
+        [
+            a[0] + (b[0] - a[0]) * u,
+            a[1] + (b[1] - a[1]) * u,
+            a[2] + (b[2] - a[2]) * u,
+            a[3] + (b[3] - a[3]) * u,
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tri_grad_n(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        c: Vec3,
+        normal: Vec3,
+        ca: [f32; 4],
+        cb: [f32; 4],
+        cc: [f32; 4],
+        material: [f32; 4],
+    ) {
+        let n = normal.normalize().to_array();
+        self.out.push(Vertex3D {
+            pos: a.to_array(),
+            normal: n,
+            color: ca,
+            material,
+        });
+        self.out.push(Vertex3D {
+            pos: b.to_array(),
+            normal: n,
+            color: cb,
+            material,
+        });
+        self.out.push(Vertex3D {
+            pos: c.to_array(),
+            normal: n,
+            color: cc,
+            material,
+        });
+    }
+
+    /// Smooth multi-segment rounded rolling ukiyo-e ridge curve with seamless horizontal shading.
     #[allow(clippy::too_many_arguments)]
     fn rolling_ridge(
         &mut self,
         x0: f32,
         x1: f32,
         y_base: f32,
-        z_back: f32,
-        z_front: f32,
+        z_plane: f32,
         peak_h: f32,
         skew: f32,
         segs: usize,
@@ -409,10 +451,7 @@ impl<'a> MeshWriter<'a> {
             let s = (skewed * std::f32::consts::PI).sin().max(0.0);
             y_base + peak_h * s.powf(1.35)
         };
-        let ridge_z = |t: f32| -> f32 {
-            let s = (t * std::f32::consts::PI).sin().max(0.0);
-            z_back + (z_front - z_back) * s * 0.45
-        };
+        let n = Vec3::new(0.0, 0.24, 0.97).normalize().to_array();
 
         for i in 0..segs {
             let t0 = i as f32 / segs as f32;
@@ -421,15 +460,50 @@ impl<'a> MeshWriter<'a> {
             let xb = x0 + (x1 - x0) * t1;
             let ya = ridge_h(t0);
             let yb = ridge_h(t1);
-            let za = ridge_z(t0);
-            let zb = ridge_z(t1);
 
-            let ba = Vec3::new(xa, y_base, z_front);
-            let bb = Vec3::new(xb, y_base, z_front);
-            let ta = Vec3::new(xa, ya, za);
-            let tb = Vec3::new(xb, yb, zb);
-            let col = if t0 + t1 < 1.0 { col_lit } else { col_shade };
-            self.quad(ba, bb, tb, ta, col, material);
+            let ba = Vec3::new(xa, y_base, z_plane);
+            let bb = Vec3::new(xb, y_base, z_plane);
+            let ta = Vec3::new(xa, ya, z_plane);
+            let tb = Vec3::new(xb, yb, z_plane);
+            let ca = Self::lerp_col(col_lit, col_shade, t0);
+            let cb = Self::lerp_col(col_lit, col_shade, t1);
+
+            self.out.push(Vertex3D {
+                pos: ba.to_array(),
+                normal: n,
+                color: ca,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: bb.to_array(),
+                normal: n,
+                color: cb,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: tb.to_array(),
+                normal: n,
+                color: cb,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: ba.to_array(),
+                normal: n,
+                color: ca,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: tb.to_array(),
+                normal: n,
+                color: cb,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: ta.to_array(),
+                normal: n,
+                color: ca,
+                material,
+            });
         }
     }
 
@@ -582,51 +656,140 @@ fn build_layer1_sky_and_mountains(
     let fuji_base = (((rig.anchor_x + para_far) / fuji_span).round()) * fuji_span - para_far;
     for offset in [-1.0, 0.0, 1.0] {
         let cx = fuji_base + offset * fuji_span;
-        let z_peak = -16.2;
-        let z_base = -16.6;
+        let z_fuji = -16.4;
         let y_base = -0.8;
         let y_mid = 4.2;
         let y_snow = 6.9;
         let y_top = 10.4;
 
-        let base_l = Vec3::new(cx - 14.0, y_base, z_base);
-        let base_c = Vec3::new(cx, y_base, z_peak + 0.55);
-        let base_r = Vec3::new(cx + 14.0, y_base, z_base);
+        let base_l = Vec3::new(cx - 14.0, y_base, z_fuji);
+        let base_c = Vec3::new(cx, y_base, z_fuji);
+        let base_r = Vec3::new(cx + 14.0, y_base, z_fuji);
 
-        let mid_l = Vec3::new(cx - 6.8, y_mid, z_base + 0.12);
-        let mid_c = Vec3::new(cx, y_mid, z_peak + 0.42);
-        let mid_r = Vec3::new(cx + 6.8, y_mid, z_base + 0.12);
+        let mid_l = Vec3::new(cx - 6.8, y_mid, z_fuji);
+        let mid_c = Vec3::new(cx, y_mid, z_fuji);
+        let mid_r = Vec3::new(cx + 6.8, y_mid, z_fuji);
 
-        let snow_l = Vec3::new(cx - 3.65, y_snow, z_peak + 0.05);
-        let snow_c_hi = Vec3::new(cx - 0.85, y_snow + 0.25, z_peak + 0.30);
-        let snow_c_mid = Vec3::new(cx, y_snow - 0.55, z_peak + 0.36);
-        let snow_c_lo = Vec3::new(cx + 0.95, y_snow + 0.18, z_peak + 0.30);
-        let snow_r = Vec3::new(cx + 3.65, y_snow, z_peak + 0.05);
+        let snow_l = Vec3::new(cx - 3.65, y_snow, z_fuji + 0.02);
+        let snow_c_hi = Vec3::new(cx - 0.85, y_snow + 0.25, z_fuji + 0.02);
+        let snow_c_mid = Vec3::new(cx, y_snow - 0.55, z_fuji + 0.02);
+        let snow_c_lo = Vec3::new(cx + 0.95, y_snow + 0.18, z_fuji + 0.02);
+        let snow_r = Vec3::new(cx + 3.65, y_snow, z_fuji + 0.02);
 
-        let crater_l = Vec3::new(cx - 1.15, y_top, z_peak);
-        let crater_r = Vec3::new(cx + 1.15, y_top, z_peak);
-        let crater_c = Vec3::new(cx, y_top - 0.16, z_peak + 0.14);
+        let crater_l = Vec3::new(cx - 1.15, y_top, z_fuji + 0.02);
+        let crater_r = Vec3::new(cx + 1.15, y_top, z_fuji + 0.02);
+        let crater_c = Vec3::new(cx, y_top - 0.16, z_fuji + 0.02);
 
         let body_mat = [0.10, 0.52, 0.0, 0.0];
         let snow_mat = [0.22, 0.36, 0.0, 0.0];
+        let fuji_n = Vec3::new(0.0, 0.22, 0.975).normalize();
+        let mtn_c_mid = MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.5);
+        let snow_c_mid_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.5);
 
-        // Lower volcanic skirt (continuous across center ridge, zero gap).
-        op.quad(base_l, base_c, mid_c, mid_l, mtn_mid_c, body_mat);
-        op.quad(base_c, base_r, mid_r, mid_c, mtn_far_c, body_mat);
+        // Lower volcanic skirt with smooth horizontal shading (no vertical center crease).
+        op.tri_grad_n(
+            base_l, base_c, mid_c, fuji_n, mtn_mid_c, mtn_c_mid, mtn_c_mid, body_mat,
+        );
+        op.tri_grad_n(
+            base_l, mid_c, mid_l, fuji_n, mtn_mid_c, mtn_c_mid, mtn_mid_c, body_mat,
+        );
+        op.tri_grad_n(
+            base_c, base_r, mid_r, fuji_n, mtn_c_mid, mtn_far_c, mtn_far_c, body_mat,
+        );
+        op.tri_grad_n(
+            base_c, mid_r, mid_c, fuji_n, mtn_c_mid, mtn_far_c, mtn_c_mid, body_mat,
+        );
 
         // Middle shoulder meeting snow edge seamlessly.
-        op.quad(mid_l, mid_c, snow_c_mid, snow_l, mtn_mid_c, body_mat);
-        op.quad(mid_c, mid_r, snow_r, snow_c_mid, mtn_far_c, body_mat);
-        op.tri(snow_l, snow_c_mid, snow_c_hi, mtn_mid_c, body_mat);
-        op.tri(snow_c_mid, snow_r, snow_c_lo, mtn_far_c, body_mat);
+        op.tri_grad_n(
+            mid_l, mid_c, snow_c_mid, fuji_n, mtn_mid_c, mtn_c_mid, mtn_c_mid, body_mat,
+        );
+        op.tri_grad_n(
+            mid_l, snow_c_mid, snow_l, fuji_n, mtn_mid_c, mtn_c_mid, mtn_mid_c, body_mat,
+        );
+        op.tri_grad_n(
+            mid_c, mid_r, snow_r, fuji_n, mtn_c_mid, mtn_far_c, mtn_far_c, body_mat,
+        );
+        op.tri_grad_n(
+            mid_c, snow_r, snow_c_mid, fuji_n, mtn_c_mid, mtn_far_c, mtn_c_mid, body_mat,
+        );
+        op.tri_grad_n(
+            snow_l,
+            snow_c_mid,
+            snow_c_hi,
+            fuji_n,
+            mtn_mid_c,
+            mtn_c_mid,
+            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.35),
+            body_mat,
+        );
+        op.tri_grad_n(
+            snow_c_mid,
+            snow_r,
+            snow_c_lo,
+            fuji_n,
+            mtn_c_mid,
+            mtn_far_c,
+            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.65),
+            body_mat,
+        );
 
-        // Flush scalloped snow cap right onto the crater rim.
-        op.tri(snow_l, snow_c_hi, crater_l, snow_c, snow_mat);
-        op.tri(snow_c_hi, snow_c_mid, crater_c, snow_c, snow_mat);
-        op.tri(snow_c_hi, crater_c, crater_l, snow_c, snow_mat);
-        op.tri(snow_c_mid, snow_c_lo, crater_c, snow_shade_c, snow_mat);
-        op.tri(snow_c_lo, crater_r, crater_c, snow_shade_c, snow_mat);
-        op.tri(snow_c_lo, snow_r, crater_r, snow_shade_c, snow_mat);
+        // Flush scalloped snow cap with soft continuous shading across crater rim.
+        let s_hi_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.32);
+        let s_lo_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.68);
+        op.tri_grad_n(
+            snow_l, snow_c_hi, crater_l, fuji_n, snow_c, s_hi_col, snow_c, snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_hi,
+            snow_c_mid,
+            crater_c,
+            fuji_n,
+            s_hi_col,
+            snow_c_mid_col,
+            snow_c_mid_col,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_hi,
+            crater_c,
+            crater_l,
+            fuji_n,
+            s_hi_col,
+            snow_c_mid_col,
+            snow_c,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_mid,
+            snow_c_lo,
+            crater_c,
+            fuji_n,
+            snow_c_mid_col,
+            s_lo_col,
+            snow_c_mid_col,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_lo,
+            crater_r,
+            crater_c,
+            fuji_n,
+            s_lo_col,
+            snow_shade_c,
+            snow_c_mid_col,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_lo,
+            snow_r,
+            crater_r,
+            fuji_n,
+            s_lo_col,
+            snow_shade_c,
+            snow_shade_c,
+            snow_mat,
+        );
     }
 
     // Layered rolling misty mountain range with smooth ukiyo-e ridge curves (z = -14..-11.6).
@@ -637,17 +800,16 @@ fn build_layer1_sky_and_mountains(
     for idx in r_start..=r_end {
         let bx = idx as f32 * range_span - para_mid;
         let peak_h = 4.3 + ((idx.abs() * 37) % 11) as f32 * 0.34;
-        let z_peak = -12.6 - (idx.abs() % 3) as f32 * 0.85;
+        let z_plane = -12.6 - (idx.abs() % 3) as f32 * 0.85;
         let skew = 0.84 + ((idx.abs() * 17) % 5) as f32 * 0.08;
         op.rolling_ridge(
             bx - 3.8,
             bx + range_span + 3.8,
             -0.5,
-            z_peak - 0.5,
-            z_peak + 0.85,
+            z_plane,
             peak_h + 0.5,
             skew,
-            10,
+            14,
             mtn_mid_c,
             mtn_far_c,
             [0.10, 0.52, 0.0, 0.0],
@@ -731,7 +893,7 @@ fn build_layer2_midground(
     let stone_c = op.col(pal.stone, 1.0);
     let window_c = op.col(pal.light, 1.0);
 
-    // Cedar hills & smooth terraced slopes (z = -7.8..-5.8).
+    // Cedar hills & smooth terraced slopes kept cleanly behind pagodas/shrines (z = -9.6..-8.9).
     let hill_shade_c = op.col(
         [
             pal.hillside[0] * 0.90,
@@ -747,31 +909,30 @@ fn build_layer2_midground(
     for idx in h_start..=h_end {
         let bx = idx as f32 * hill_span - para_hill;
         let peak_h = 2.0 + ((idx.abs() * 23) % 8) as f32 * 0.30;
-        let z = -7.6 + (idx.abs() % 2) as f32 * 0.9;
+        let z_plane = -9.6 + (idx.abs() % 2) as f32 * 0.65;
         let skew = 0.82 + ((idx.abs() * 13) % 5) as f32 * 0.09;
         op.rolling_ridge(
             bx - 2.6,
             bx + hill_span + 2.6,
             -0.35,
-            z - 0.55,
-            z + 0.95,
+            z_plane,
             peak_h + 0.35,
             skew,
-            10,
+            14,
             hill_c,
             hill_shade_c,
             [0.0, 0.36, 0.0, 0.0],
         );
     }
 
-    // Tiered Japanese pagodas & shrine roofs perched along midground hills.
+    // Tiered Japanese pagodas & shrine roofs positioned cleanly in front of midground hills.
     let para_arch = snapshot.crane.x * 0.42;
     let arch_span = 18.0;
     let a_start = ((x0 + para_arch) / arch_span).floor() as i32 - 1;
     let a_end = ((x1 + para_arch) / arch_span).ceil() as i32 + 1;
     for idx in a_start..=a_end {
         let bx = idx as f32 * arch_span - para_arch;
-        let z = -6.2 - (idx.abs() % 2) as f32 * 0.9;
+        let z = -5.6 - (idx.abs() % 2) as f32 * 0.5;
         if idx % 2 == 0 {
             // Stone terrace foundation grounded down past pond level (never floating!).
             let y = 1.1;
@@ -1233,15 +1394,6 @@ fn build_layer3_gameplay(
                     cap_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
-                // Small central plaque (*gakuzuka*) nestled inside the upper frame.
-                if beam_top_y - gap_top > 0.72 {
-                    op.box_3d(
-                        Vec3::new(gate.x - 0.14, gap_top + 0.22, -0.20),
-                        Vec3::new(gate.x + 0.14, gap_top + 0.68, 0.20),
-                        cap_c,
-                        [0.0, 0.12, 0.0, 0.0],
-                    );
-                }
                 // Gracefully curved upturned multi-segment *kasagi* & dark *shimaki* cap.
                 let segs = 7usize;
                 let span_z = (z_front + 0.82) - (z_back - 0.82);
@@ -1783,50 +1935,94 @@ fn build_layer5_foreground(
     is_srgb: bool,
     mesh: &mut SceneMesh,
 ) {
-    let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
-
-    // Soft translucent layered curved pine fronds framing the lower pond edge.
-    let pine_c = tr.col(pal.pine_fg, 0.34);
-    let pine_soft_c = tr.col(pal.pine_fg, 0.18);
+    // Grounded foreground mossy river-stone clusters with slender opaque swaying reeds
+    // resting directly at WATER_Y (never hovering as translucent ovals in mid-pond).
     let bough_span = 22.0;
     let b_start = ((vis_min_x) / bough_span).floor() as i32 - 1;
     let b_end = ((vis_max_x) / bough_span).ceil() as i32 + 1;
-    for idx in b_start..=b_end {
-        let bx = idx as f32 * bough_span + 6.0;
-        let sway = (time_s * 1.1 + idx as f32 * 0.9).sin() * 0.14;
-        // Graceful layered curving fronds brushing the lower border (z = +3.1).
-        for f in 0..3 {
-            let dir = (f as f32 - 1.0) * 0.78;
-            let base_x = bx + dir * 0.95;
-            let base_y = -0.35 + (f == 1) as i32 as f32 * 0.12;
-            let z = 3.05 + f as f32 * 0.09;
-            let reach = if f == 1 { 1.18 } else { 0.92 };
-            let segs = 4usize;
-            for s in 0..segs {
-                let t0 = s as f32 / segs as f32;
-                let t1 = (s + 1) as f32 / segs as f32;
-                let curve = |t: f32| -> Vec3 {
-                    Vec3::new(
-                        base_x + (dir * 0.65 + sway) * t * t,
-                        base_y + reach * t * (1.2 - 0.35 * t),
-                        z,
-                    )
-                };
-                let p0 = curve(t0);
-                let p1 = curve(t1);
-                let pad_rx = (1.0 - t0 * 0.55) * 0.62;
-                let pad_ry = (1.0 - t0 * 0.55) * 0.24;
-                tr.disc_xy(
-                    p0.lerp(p1, 0.5),
-                    pad_rx,
-                    pad_ry,
-                    10,
-                    pine_c,
-                    pine_soft_c,
-                    [0.08, 0.0, 0.0, 0.0],
+    {
+        let mut op = MeshWriter::new(&mut mesh.opaque, is_srgb);
+        let stone_c = op.col(pal.stone, 1.0);
+        let stone_dark_c = op.col(
+            [
+                pal.stone[0] * 0.86,
+                pal.stone[1] * 0.88,
+                pal.stone[2] * 0.90,
+            ],
+            1.0,
+        );
+        let reed_c = op.col(pal.pine_fg, 1.0);
+        let reed_tip_c = op.col(pal.bamboo_leaf, 1.0);
+
+        for idx in b_start..=b_end {
+            let bx = idx as f32 * bough_span + 6.0;
+            let z = 2.65;
+            let sway = (time_s * 1.15 + idx as f32 * 0.9).sin() * 0.12;
+
+            // Low grounded river-stone pair sitting squarely on the pond surface.
+            op.boulder(
+                Vec3::new(bx, WATER_Y + 0.02, z),
+                0.56,
+                0.24,
+                0.38,
+                stone_c,
+                [0.0, 0.08, 0.0, 0.0],
+            );
+            op.boulder(
+                Vec3::new(bx + 0.52, WATER_Y + 0.01, z + 0.14),
+                0.34,
+                0.16,
+                0.26,
+                stone_dark_c,
+                [0.0, 0.08, 0.0, 0.0],
+            );
+
+            // Graceful slender opaque reed blades rising organically from the stone cluster.
+            let blades: [(f32, f32, f32, f32); 5] = [
+                (-0.24, 0.92, -0.18, 0.08),
+                (-0.08, 1.26, -0.05, 0.05),
+                (0.06, 1.12, 0.09, -0.04),
+                (0.22, 0.86, 0.18, 0.06),
+                (0.46, 0.72, 0.24, 0.12),
+            ];
+            for (ox, h, lean, oz) in blades {
+                let root = Vec3::new(bx + ox, WATER_Y + 0.06, z + oz);
+                let tip = Vec3::new(bx + ox + lean + sway * h * 0.65, WATER_Y + h, z + oz);
+                let mid = root.lerp(tip, 0.52).add(Vec3::new(sway * 0.18, 0.0, 0.0));
+                let w0 = Vec3::new(0.048, 0.0, 0.0);
+                let w1 = Vec3::new(0.028, 0.0, 0.0);
+                op.quad(
+                    root.sub(w0),
+                    root.add(w0),
+                    mid.add(w1),
+                    mid.sub(w1),
+                    reed_c,
+                    [0.04, 0.08, 0.0, 0.0],
+                );
+                op.tri(
+                    mid.sub(w1),
+                    mid.add(w1),
+                    tip,
+                    reed_tip_c,
+                    [0.04, 0.08, 0.0, 0.0],
                 );
             }
         }
+    }
+
+    let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
+    let foam_c = tr.col(pal.water_foam, 0.24);
+    for idx in b_start..=b_end {
+        let bx = idx as f32 * bough_span + 6.0;
+        let z = 2.65;
+        tr.ring_xz(
+            Vec3::new(bx + 0.14, WATER_Y + 0.018, z + 0.04),
+            0.52,
+            0.78,
+            14,
+            foam_c,
+            [0.55, 0.06, 0.0, 0.0],
+        );
     }
 
     // Drifting sakura petals (Dawn) / maple leaves (Sunset) / warm fireflies (Night).
