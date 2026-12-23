@@ -7,6 +7,18 @@ const MAX_RIPPLES: usize = 16;
 const MAX_BURST_PARTICLES: usize = 40;
 const AMBIENT_PARTICLE_COUNT: usize = 26;
 const AMBIENT_PARTICLE_COUNT_REDUCED: usize = 9;
+const WIND_RIBBON_COUNT: usize = 4;
+const WIND_RIBBON_COUNT_REDUCED: usize = 2;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindRibbon {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub len: f32,
+    pub wave_phase: f32,
+    pub amp: f32,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct WaterRipple {
@@ -58,6 +70,7 @@ pub struct VisualEffects {
     reduced_motion: bool,
     pub ripples: Vec<WaterRipple>,
     pub particles: Vec<PetalParticle>,
+    pub wind_ribbons: Vec<WindRibbon>,
 }
 
 impl Default for VisualEffects {
@@ -81,8 +94,10 @@ impl VisualEffects {
             reduced_motion,
             ripples: Vec::with_capacity(MAX_RIPPLES),
             particles: Vec::with_capacity(AMBIENT_PARTICLE_COUNT + MAX_BURST_PARTICLES),
+            wind_ribbons: Vec::with_capacity(WIND_RIBBON_COUNT),
         };
         fx.seed_ambient_particles(0.0);
+        fx.seed_wind_ribbons(0.0);
         fx
     }
 
@@ -97,6 +112,7 @@ impl VisualEffects {
                 .collect();
             self.particles = keep_bursts;
             self.seed_ambient_particles(self.cam_lag_x);
+            self.seed_wind_ribbons(self.cam_lag_x);
         }
     }
 
@@ -127,6 +143,7 @@ impl VisualEffects {
         self.ripples.clear();
         self.particles.clear();
         self.seed_ambient_particles(snapshot.crane.x);
+        self.seed_wind_ribbons(snapshot.crane.x);
     }
 
     fn next_rand(&mut self) -> f32 {
@@ -168,6 +185,35 @@ impl VisualEffects {
                 max_age: 999.0,
                 alt_color,
                 ambient: true,
+            });
+        }
+    }
+
+    fn seed_wind_ribbons(&mut self, center_x: f32) {
+        self.wind_ribbons.clear();
+        let target = if self.reduced_motion {
+            WIND_RIBBON_COUNT_REDUCED
+        } else {
+            WIND_RIBBON_COUNT
+        };
+        let min_x = center_x - 10.0;
+        let span_x = 34.0;
+        for i in 0..target {
+            let slot = (i as f32 + 0.15 + self.next_rand() * 0.7) / target as f32;
+            let x = min_x + slot * span_x;
+            let y = (1.9 + (i as f32 + 0.35 + self.next_rand() * 0.3) * (6.8 / target as f32))
+                .clamp(1.7, 8.9);
+            let z = -0.65 + (i % 2) as f32 * 1.45;
+            let len = 3.0 + self.next_rand() * 1.1;
+            let wave_phase = self.next_rand() * std::f32::consts::TAU;
+            let amp = 0.18 + self.next_rand() * 0.10;
+            self.wind_ribbons.push(WindRibbon {
+                x,
+                y,
+                z,
+                len,
+                wave_phase,
+                amp,
             });
         }
     }
@@ -335,6 +381,19 @@ impl VisualEffects {
             }
         }
         self.particles.retain(|p| p.ambient || p.age < p.max_age);
+
+        // Smoothly integrate calm leftward wind ribbons (immune to wind_x sign flips).
+        let ribbon_min_x = snapshot.crane.x - 14.0;
+        let ribbon_max_x = snapshot.crane.x + 24.0;
+        for ribbon in &mut self.wind_ribbons {
+            ribbon.x += (-0.85 + wind_x * 0.28) * dt;
+            ribbon.wave_phase += dt * 1.15;
+            if ribbon.x < ribbon_min_x {
+                ribbon.x = ribbon_max_x;
+            } else if ribbon.x > ribbon_max_x {
+                ribbon.x = ribbon_min_x;
+            }
+        }
     }
 
     /// Computes perspective 3/4 camera rig keeping vertical corridor `[-0.6, 10.6]` framed
@@ -476,5 +535,47 @@ mod tests {
         }
         assert!(fx.ripples.is_empty());
         assert_eq!(fx.particles.len(), base_count);
+    }
+
+    #[test]
+    fn wind_ribbons_drift_smoothly_when_wind_flips_sign() {
+        let sim = Simulation::new(11, GameMode::Classic);
+        let mut snap = sim.snapshot();
+        snap.wind_x = 1.0;
+
+        let mut fx = VisualEffects::new(false);
+        fx.reset(&snap);
+        assert_eq!(fx.wind_ribbons.len(), 4);
+
+        let dt = 1.0 / 60.0;
+        let mut prev_xs: Vec<f32> = fx.wind_ribbons.iter().map(|r| r.x).collect();
+        let mut prev_phases: Vec<f32> = fx.wind_ribbons.iter().map(|r| r.wave_phase).collect();
+
+        for frame in 0..60 {
+            snap.wind_x = if frame < 30 { 1.0 } else { -1.0 };
+            fx.update(&snap, &[], dt);
+
+            for (i, ribbon) in fx.wind_ribbons.iter().enumerate() {
+                let dx = ribbon.x - prev_xs[i];
+                let expected_dx = (-0.85 + snap.wind_x * 0.28) * dt;
+                assert!(
+                    (dx - expected_dx).abs() < 1e-4,
+                    "ribbon {i} jumped discontinuously on frame {frame}: dx={dx}, expected={expected_dx}"
+                );
+                assert!(
+                    dx < 0.0,
+                    "ribbon {i} should drift gently leftward without reversing, got dx={dx}"
+                );
+                let dphase = ribbon.wave_phase - prev_phases[i];
+                assert!((dphase - dt * 1.15).abs() < 1e-4);
+                prev_xs[i] = ribbon.x;
+                prev_phases[i] = ribbon.wave_phase;
+            }
+        }
+
+        fx.set_reduced_motion(true);
+        assert_eq!(fx.wind_ribbons.len(), 2);
+        fx.reset(&snap);
+        assert_eq!(fx.wind_ribbons.len(), 2);
     }
 }

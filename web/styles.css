@@ -69,23 +69,22 @@ body {
 
 .ema-tag {
   position: absolute;
-  transform: translate(-50%, -100%);
-  padding: 2px 7px;
+  transform: translate(-50%, -50%);
+  padding: 0;
   font-family: var(--kaze-font-display);
   font-size: 0.72rem;
-  font-weight: 600;
+  font-weight: 700;
   line-height: 1.25;
   white-space: nowrap;
   color: var(--kaze-ink);
-  background: rgba(250, 245, 236, 0.88);
-  border: 1px solid var(--kaze-cedar);
-  border-radius: 3px;
-  box-shadow: 0 1px 4px rgba(42, 38, 34, 0.12);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  text-shadow: 0 1px 0 rgba(250, 245, 236, 0.55);
 }
 
 .ema-tag-self {
-  border-color: var(--kaze-vermilion);
-  background: rgba(250, 245, 236, 0.95);
+  color: #7c2d1f;
 }
 
 #kaze-hud {

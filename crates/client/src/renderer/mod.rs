@@ -1495,7 +1495,8 @@ impl ApplicationHandler<AppEvent> for App {
                 }
 
                 if let Some(rig) = active_rig {
-                    self.projected_ema = project_ema_markers(&self.ema_markers, &rig);
+                    self.projected_ema =
+                        project_ema_markers(&self.ema_markers, &rig, self.fx.time_s());
                 } else {
                     self.projected_ema.clear();
                 }
