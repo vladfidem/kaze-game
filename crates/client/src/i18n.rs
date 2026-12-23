@@ -78,6 +78,12 @@ pub struct Strings {
     pub name_prompt: &'static str,
     pub save: &'static str,
     pub offline_notice: &'static str,
+    pub wetness_label: &'static str,
+    pub streak_label: &'static str,
+    pub best_streak_label: &'static str,
+    pub paused_label: &'static str,
+    pub crashed_title: &'static str,
+    pub language_toggle: &'static str,
 }
 
 pub const UK: Strings = Strings {
@@ -99,6 +105,12 @@ pub const UK: Strings = Strings {
     name_prompt: "Як підписати твого журавлика?",
     save: "Зберегти",
     offline_notice: "Рейтинг недоступний офлайн — політ працює без обмежень.",
+    wetness_label: "Волога",
+    streak_label: "Серія",
+    best_streak_label: "Найкраща серія",
+    paused_label: "На паузі",
+    crashed_title: "Політ завершено",
+    language_toggle: "EN",
 };
 
 pub const EN: Strings = Strings {
@@ -120,6 +132,12 @@ pub const EN: Strings = Strings {
     name_prompt: "How should we sign your crane?",
     save: "Save",
     offline_notice: "Leaderboard is unavailable offline — flight works normally.",
+    wetness_label: "Wetness",
+    streak_label: "Streak",
+    best_streak_label: "Best streak",
+    paused_label: "Paused",
+    crashed_title: "Flight ended",
+    language_toggle: "UA",
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -153,7 +171,7 @@ pub fn detect_browser_locale() -> Locale {
 mod tests {
     use super::*;
 
-    fn all_fields(s: &Strings) -> [&'static str; 18] {
+    fn all_fields(s: &Strings) -> [&'static str; 24] {
         [
             s.title,
             s.play,
@@ -173,6 +191,12 @@ mod tests {
             s.name_prompt,
             s.save,
             s.offline_notice,
+            s.wetness_label,
+            s.streak_label,
+            s.best_streak_label,
+            s.paused_label,
+            s.crashed_title,
+            s.language_toggle,
         ]
     }
 

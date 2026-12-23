@@ -4,6 +4,18 @@
   box-sizing: border-box;
 }
 
+:root {
+  --kaze-ink: #2a2622;
+  --kaze-muted: #5c554c;
+  --kaze-washi: rgba(250, 245, 236, 0.88);
+  --kaze-washi-solid: #faf5ec;
+  --kaze-cedar: #c4a882;
+  --kaze-vermilion: #c84b31;
+  --kaze-indigo: #4a5e7a;
+  --kaze-font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", "Noto Serif", Georgia, serif;
+  --kaze-font-ui: "Avenir Next", "Segoe UI", "Noto Sans", system-ui, -apple-system, sans-serif;
+}
+
 html,
 body {
   margin: 0;
@@ -11,6 +23,8 @@ body {
   width: 100%;
   height: 100%;
   background: #f4ede1;
+  color: var(--kaze-ink);
+  font-family: var(--kaze-font-ui);
   overflow: hidden;
   overscroll-behavior: none;
   touch-action: none;
@@ -33,6 +47,221 @@ body {
 }
 
 #kaze-canvas:focus-visible {
-  outline: 2px solid #c84b31;
+  outline: 2px solid var(--kaze-vermilion);
   outline-offset: -2px;
+}
+
+#kaze-hud {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding:
+    max(12px, env(safe-area-inset-top))
+    max(14px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom))
+    max(14px, env(safe-area-inset-left));
+  z-index: 10;
+}
+
+#kaze-hud[data-phase="night"] .hud-score,
+#kaze-hud[data-phase="night"] .hud-mode-tag,
+#kaze-hud[data-phase="night"] .hud-streak,
+#kaze-hud[data-phase="night"] .hud-wetness-label {
+  color: #faf5ec;
+  text-shadow: 0 1px 4px rgba(31, 43, 70, 0.55);
+}
+
+.hud-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.hud-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hud-score-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.hud-score {
+  font-family: var(--kaze-font-display);
+  font-size: clamp(1.75rem, 4.5vw, 2.5rem);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--kaze-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-mode-tag {
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--kaze-muted);
+}
+
+.hud-streak {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.84rem;
+  color: var(--kaze-vermilion);
+  font-weight: 500;
+}
+
+.hud-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-wetness {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-wetness-label {
+  font-size: 0.78rem;
+  color: var(--kaze-muted);
+}
+
+.hud-wetness-track {
+  width: 72px;
+  height: 7px;
+  background: rgba(250, 245, 236, 0.72);
+  border: 1px solid var(--kaze-cedar);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.hud-wetness-fill {
+  height: 100%;
+  background: var(--kaze-indigo);
+  transition: width 80ms linear;
+}
+
+.hud-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  pointer-events: auto;
+}
+
+.hud-btn {
+  appearance: none;
+  font-family: var(--kaze-font-ui);
+  font-size: 0.85rem;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--kaze-ink);
+  background: var(--kaze-washi);
+  border: 1px solid var(--kaze-cedar);
+  border-radius: 4px;
+  padding: 6px 10px;
+  min-height: 34px;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.hud-btn:hover {
+  background: var(--kaze-washi-solid);
+  border-color: var(--kaze-ink);
+}
+
+.hud-btn:focus-visible {
+  outline: 2px solid var(--kaze-vermilion);
+  outline-offset: 2px;
+}
+
+.hud-btn-primary {
+  background: var(--kaze-vermilion);
+  border-color: #a83b24;
+  color: var(--kaze-washi-solid);
+}
+
+.hud-btn-primary:hover {
+  background: #b83a2d;
+  border-color: #8e2a20;
+}
+
+.hud-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  pointer-events: auto;
+}
+
+.hud-overlay[hidden],
+.hud-streak[hidden] {
+  display: none;
+}
+
+.ema-plaque {
+  width: min(300px, 90vw);
+  background: var(--kaze-washi-solid);
+  border: 1px solid var(--kaze-cedar);
+  border-radius: 4px;
+  padding: 22px 24px;
+  text-align: center;
+  color: var(--kaze-ink);
+}
+
+.plaque-title {
+  margin: 0 0 14px;
+  font-family: var(--kaze-font-display);
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.plaque-stats {
+  display: flex;
+  justify-content: center;
+  gap: 28px;
+  margin-bottom: 18px;
+}
+
+.plaque-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stat-label {
+  font-size: 0.8rem;
+  color: var(--kaze-muted);
+}
+
+.stat-val {
+  font-family: var(--kaze-font-display);
+  font-size: 1.6rem;
+  font-weight: 600;
+  color: var(--kaze-ink);
+}
+
+.plaque-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hud-wetness-fill,
+  .hud-btn {
+    transition: none;
+  }
 }
