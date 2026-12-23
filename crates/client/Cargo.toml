@@ -13,6 +13,7 @@ name = "kaze-client"
 path = "src/main.rs"
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 kaze-core = { path = "../core" }
 log = "0.4"
 wgpu = "24"
@@ -30,8 +31,16 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
   "Document",
   "Element",
+  "Event",
+  "EventTarget",
+  "HtmlButtonElement",
   "HtmlCanvasElement",
+  "HtmlElement",
+  "KeyboardEvent",
+  "MouseEvent",
   "Navigator",
+  "Performance",
+  "PointerEvent",
   "Storage",
   "Window",
 ] }
