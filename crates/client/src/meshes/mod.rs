@@ -7,7 +7,7 @@ use kaze_core::{
 };
 
 use self::math::Vec3;
-use crate::leaderboard::{EmaMarker, EMA_Z};
+use crate::leaderboard::{ema_sway_x, EmaMarker, EMA_Z};
 use crate::renderer::effects::{CameraRig, VisualEffects};
 use crate::renderer::palette::{
     hex_to_srgb_rgb, srgb_rgb_to_color, wet_paper_rgb, DioramaPalette, EMA_CEDAR, SUMI_INK,
@@ -766,7 +766,9 @@ pub fn build_diorama_mesh(
     // ---------------------------------------------------------------------
     // LAYER 3 (z = -1.5..+1.5): Bamboo, Onsen, Torii, Lanterns, Mist/Rain, Wind Ribbons, Crane
     // ---------------------------------------------------------------------
-    build_layer3_gameplay(snapshot, &pal, time_s, vis_min_x, vis_max_x, is_srgb, mesh);
+    build_layer3_gameplay(
+        snapshot, fx, &pal, time_s, vis_min_x, vis_max_x, is_srgb, mesh,
+    );
 
     // Wooden *ema* plaques marking personal-best & rival gates in Layer 3.
     build_ema_markers(ema_markers, &pal, time_s, is_srgb, mesh);
@@ -810,12 +812,11 @@ fn build_ema_markers(
     let mat_cord = [0.12, 0.10, 0.0, 0.0];
 
     for marker in markers {
-        let sway = (time_s * 1.35 + marker.gate_index as f32 * 0.9).sin() * 0.06;
-        let cx = marker.world_x + sway * 0.45;
+        let cx = marker.world_x + ema_sway_x(time_s, marker.gate_index);
         let cy = marker.world_y;
         let z = EMA_Z;
-        let hw = 0.56;
-        let body_h = 0.42;
+        let hw = 0.72;
+        let body_h = 0.46;
         let ridge_h = 0.24;
         let depth = 0.06;
         let y_bot = cy - body_h * 0.5;
@@ -873,8 +874,8 @@ fn build_ema_markers(
             mat,
         );
 
-        // Vermilion hanging cord looped above the apex (with delicate brass knot feel).
-        let anchor = Vec3::new(marker.world_x, y_peak + 0.56, z);
+        // Vermilion hanging cord extending cleanly up off-screen (matching hanging lanterns).
+        let anchor = Vec3::new(marker.world_x, 18.0, z);
         let hole = Vec3::new(cx, y_peak - 0.02, z);
         op.smooth_prism_segment(anchor, hole, 0.020, 0.020, 10, cord_c, mat_cord);
         op.box_3d(
@@ -1403,8 +1404,10 @@ fn build_layer4_water(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_layer3_gameplay(
     snapshot: &WorldSnapshot,
+    fx: &VisualEffects,
     pal: &DioramaPalette,
     time_s: f32,
     vis_min_x: f32,
@@ -2022,43 +2025,38 @@ fn build_layer3_gameplay(
         }
     }
 
-    // 6. Flowing translucent *washi* wind ribbons driven by `snapshot.wind_x`.
+    // 6. Flowing translucent *washi* wind ribbons integrated smoothly in `VisualEffects`.
     {
         let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
-        let speed = 1.6 + snapshot.wind_x.abs() * 0.9;
-        let dir = if snapshot.wind_x >= 0.0 { 1.0 } else { -1.0 };
-        let ribbon_c = tr.col(pal.light, 0.28);
-        let ribbon_fade = tr.col(pal.light, 0.0);
+        let segs = 18usize;
+        let mat = [0.95, 0.05, 0.0, 0.0];
 
-        for i in 0..4 {
-            let phase = (time_s * speed * 0.16 * dir + i as f32 * 0.27).rem_euclid(1.0);
-            let rx = vis_min_x + phase * (vis_max_x - vis_min_x);
-            let base_y = 2.0 + i as f32 * 2.1;
-            let rz = -0.65 + (i % 2) as f32 * 1.45;
-            let segs = 10;
-            let len = 3.2;
+        for ribbon in &fx.wind_ribbons {
+            if ribbon.x + ribbon.len < vis_min_x - 2.0 || ribbon.x > vis_max_x + 2.0 {
+                continue;
+            }
             for s in 0..segs {
                 let t0 = s as f32 / segs as f32;
                 let t1 = (s + 1) as f32 / segs as f32;
-                let x0 = rx + t0 * len;
-                let x1 = rx + t1 * len;
+                let x0 = ribbon.x + t0 * ribbon.len;
+                let x1 = ribbon.x + t1 * ribbon.len;
                 let y0 =
-                    base_y + (t0 * std::f32::consts::TAU + time_s * 2.4 + i as f32).sin() * 0.24;
+                    ribbon.y + (t0 * std::f32::consts::TAU + ribbon.wave_phase).sin() * ribbon.amp;
                 let y1 =
-                    base_y + (t1 * std::f32::consts::TAU + time_s * 2.4 + i as f32).sin() * 0.24;
-                let half_h = 0.055 * (t0 * std::f32::consts::PI).sin().max(0.2);
-                let c = if s == 0 || s + 1 == segs {
-                    ribbon_fade
-                } else {
-                    ribbon_c
-                };
-                tr.quad(
-                    Vec3::new(x0, y0 - half_h, rz),
-                    Vec3::new(x1, y1 - half_h, rz),
-                    Vec3::new(x1, y1 + half_h, rz),
-                    Vec3::new(x0, y0 + half_h, rz),
-                    c,
-                    [0.95, 0.05, 0.0, 0.0],
+                    ribbon.y + (t1 * std::f32::consts::TAU + ribbon.wave_phase).sin() * ribbon.amp;
+                let env0 = (t0 * std::f32::consts::PI).sin().max(0.0);
+                let env1 = (t1 * std::f32::consts::PI).sin().max(0.0);
+                let half_h0 = 0.042 * env0;
+                let half_h1 = 0.042 * env1;
+                let c0 = tr.col(pal.light, 0.22 * env0);
+                let c1 = tr.col(pal.light, 0.22 * env1);
+                tr.quad_grad_4(
+                    Vec3::new(x0, y0 - half_h0, ribbon.z),
+                    Vec3::new(x1, y1 - half_h1, ribbon.z),
+                    Vec3::new(x1, y1 + half_h1, ribbon.z),
+                    Vec3::new(x0, y0 + half_h0, ribbon.z),
+                    [c0, c1, c1, c0],
+                    mat,
                 );
             }
         }
