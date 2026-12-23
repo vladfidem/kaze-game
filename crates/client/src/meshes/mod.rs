@@ -233,6 +233,56 @@ impl<'a> MeshWriter<'a> {
         self.quad(p000, p100, p101, p001, color, material);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn tri_smooth(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        c: Vec3,
+        na: Vec3,
+        nb: Vec3,
+        nc: Vec3,
+        color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        self.out.push(Vertex3D {
+            pos: a.to_array(),
+            normal: na.normalize().to_array(),
+            color,
+            material,
+        });
+        self.out.push(Vertex3D {
+            pos: b.to_array(),
+            normal: nb.normalize().to_array(),
+            color,
+            material,
+        });
+        self.out.push(Vertex3D {
+            pos: c.to_array(),
+            normal: nc.normalize().to_array(),
+            color,
+            material,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quad_smooth(
+        &mut self,
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        p3: Vec3,
+        n0: Vec3,
+        n1: Vec3,
+        n2: Vec3,
+        n3: Vec3,
+        color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        self.tri_smooth(p0, p1, p2, n0, n1, n2, color, material);
+        self.tri_smooth(p0, p2, p3, n0, n2, n3, color, material);
+    }
+
     /// Faceted tapered cylinder / prism segment between `a` and `b`.
     #[allow(clippy::too_many_arguments)]
     fn prism_segment(
@@ -269,6 +319,153 @@ impl<'a> MeshWriter<'a> {
             let p2 = b.add(off1.scale(r_b));
             let p3 = b.add(off0.scale(r_b));
             self.quad(p0, p1, p2, p3, color, material);
+        }
+    }
+
+    /// Smoothly shaded tapered cylinder / prism segment with radial per-vertex normals.
+    #[allow(clippy::too_many_arguments)]
+    fn smooth_prism_segment(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        r_a: f32,
+        r_b: f32,
+        sides: usize,
+        color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        let axis = b.sub(a);
+        let len = axis.length();
+        if len < 1e-5 || sides < 3 {
+            return;
+        }
+        let dir = axis.scale(1.0 / len);
+        let up_ref = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        let u = dir.cross(up_ref).normalize();
+        let v = dir.cross(u).normalize();
+        let slope = (r_a - r_b) / len;
+
+        let step = std::f32::consts::TAU / sides as f32;
+        for i in 0..sides {
+            let t0 = i as f32 * step;
+            let t1 = (i + 1) as f32 * step;
+            let (s0, c0) = t0.sin_cos();
+            let (s1, c1) = t1.sin_cos();
+            let off0 = u.scale(c0).add(v.scale(s0));
+            let off1 = u.scale(c1).add(v.scale(s1));
+
+            let n0 = off0.add(dir.scale(slope)).normalize();
+            let n1 = off1.add(dir.scale(slope)).normalize();
+
+            let p0 = a.add(off0.scale(r_a));
+            let p1 = a.add(off1.scale(r_a));
+            let p2 = b.add(off1.scale(r_b));
+            let p3 = b.add(off0.scale(r_b));
+            self.quad_smooth(p0, p1, p2, p3, n0, n1, n1, n0, color, material);
+        }
+    }
+
+    /// Smooth surface of revolution along `axis_up` from a `(y_offset, radius)` profile
+    /// (ordered bottom-to-top) with interpolated ring normals.
+    #[allow(clippy::too_many_arguments)]
+    fn smooth_lathe(
+        &mut self,
+        center: Vec3,
+        axis_up: Vec3,
+        profile: &[(f32, f32)],
+        sides: usize,
+        color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        self.smooth_lathe_scaled(center, axis_up, profile, 1.0, 1.0, sides, color, material);
+    }
+
+    /// Anisotropically scaled smooth surface of revolution with inverse-transpose ring normals.
+    #[allow(clippy::too_many_arguments)]
+    fn smooth_lathe_scaled(
+        &mut self,
+        center: Vec3,
+        axis_up: Vec3,
+        profile: &[(f32, f32)],
+        rx_scale: f32,
+        rz_scale: f32,
+        sides: usize,
+        color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        if profile.len() < 2 || sides < 3 {
+            return;
+        }
+        let dir = axis_up.normalize();
+        let up_ref = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        let u = dir.cross(up_ref).normalize();
+        let v = dir.cross(u).normalize();
+        let inv_rx = 1.0 / rx_scale.max(1e-4);
+        let inv_rz = 1.0 / rz_scale.max(1e-4);
+
+        // Compute smooth ring normal directions `(n_radial, n_up)` along the profile.
+        let mut ring_nr: Vec<f32> = Vec::with_capacity(profile.len());
+        let mut ring_ny: Vec<f32> = Vec::with_capacity(profile.len());
+        for i in 0..profile.len() {
+            let prev = profile[i.saturating_sub(1)];
+            let next = profile[(i + 1).min(profile.len() - 1)];
+            let dy = next.0 - prev.0;
+            let dr = next.1 - prev.1;
+            let len = (dr * dr + dy * dy).sqrt();
+            if profile[i].1 <= 1e-4 {
+                ring_nr.push(0.0);
+                ring_ny.push(if i == 0 { -1.0 } else { 1.0 });
+            } else if len < 1e-5 {
+                ring_nr.push(1.0);
+                ring_ny.push(0.0);
+            } else {
+                ring_nr.push(dy / len);
+                ring_ny.push(-dr / len);
+            }
+        }
+
+        let step = std::f32::consts::TAU / sides as f32;
+        for r_idx in 0..(profile.len() - 1) {
+            let (y0, rad0) = profile[r_idx];
+            let (y1, rad1) = profile[r_idx + 1];
+            let nr0 = ring_nr[r_idx];
+            let ny0 = ring_ny[r_idx];
+            let nr1 = ring_nr[r_idx + 1];
+            let ny1 = ring_ny[r_idx + 1];
+
+            for i in 0..sides {
+                let t0 = i as f32 * step;
+                let t1 = (i + 1) as f32 * step;
+                let (s0, c0) = t0.sin_cos();
+                let (s1, c1) = t1.sin_cos();
+
+                let off0 = u.scale(c0 * rx_scale).add(v.scale(s0 * rz_scale));
+                let off1 = u.scale(c1 * rx_scale).add(v.scale(s1 * rz_scale));
+                let n_dir0 = u.scale(c0 * inv_rx).add(v.scale(s0 * inv_rz)).normalize();
+                let n_dir1 = u.scale(c1 * inv_rx).add(v.scale(s1 * inv_rz)).normalize();
+
+                let p0 = center.add(dir.scale(y0)).add(off0.scale(rad0));
+                let p1 = center.add(dir.scale(y0)).add(off1.scale(rad0));
+                let p2 = center.add(dir.scale(y1)).add(off1.scale(rad1));
+                let p3 = center.add(dir.scale(y1)).add(off0.scale(rad1));
+
+                let n0 = n_dir0.scale(nr0).add(dir.scale(ny0)).normalize();
+                let n1 = n_dir1.scale(nr0).add(dir.scale(ny0)).normalize();
+                let n2 = n_dir1.scale(nr1).add(dir.scale(ny1)).normalize();
+                let n3 = n_dir0.scale(nr1).add(dir.scale(ny1)).normalize();
+
+                if rad0 <= 1e-4 {
+                    let p_pole = center.add(dir.scale(y0));
+                    let n_pole = dir.scale(ny0);
+                    self.tri_smooth(p_pole, p2, p3, n_pole, n2, n3, color, material);
+                } else if rad1 <= 1e-4 {
+                    let p_pole = center.add(dir.scale(y1));
+                    let n_pole = dir.scale(ny1);
+                    self.tri_smooth(p0, p1, p_pole, n0, n1, n_pole, color, material);
+                } else {
+                    self.quad_smooth(p0, p1, p2, p3, n0, n1, n2, n3, color, material);
+                }
+            }
         }
     }
 
@@ -352,7 +549,7 @@ impl<'a> MeshWriter<'a> {
         }
     }
 
-    /// Rounded low-poly river-stone boulder dome for organic onsen pool rings.
+    /// Smooth rounded river-stone boulder dome for organic onsen pool rings and reeds.
     #[allow(clippy::too_many_arguments)]
     fn boulder(
         &mut self,
@@ -363,30 +560,15 @@ impl<'a> MeshWriter<'a> {
         color: [f32; 4],
         material: [f32; 4],
     ) {
-        let sides = 8usize;
-        let step = std::f32::consts::TAU / sides as f32;
-        let top = Vec3::new(center.x, center.y + ry, center.z);
-        for i in 0..sides {
-            let a0 = i as f32 * step;
-            let a1 = (i + 1) as f32 * step;
-            let (s0, c0) = a0.sin_cos();
-            let (s1, c1) = a1.sin_cos();
-
-            let b0 = Vec3::new(center.x + c0 * rx, center.y - ry * 0.25, center.z + s0 * rz);
-            let b1 = Vec3::new(center.x + c1 * rx, center.y - ry * 0.25, center.z + s1 * rz);
-            let m0 = Vec3::new(
-                center.x + c0 * rx * 0.82,
-                center.y + ry * 0.56,
-                center.z + s0 * rz * 0.82,
-            );
-            let m1 = Vec3::new(
-                center.x + c1 * rx * 0.82,
-                center.y + ry * 0.56,
-                center.z + s1 * rz * 0.82,
-            );
-            self.quad(b0, b1, m1, m0, color, material);
-            self.tri(m0, m1, top, color, material);
-        }
+        let profile = [
+            (-ry * 0.25, 0.94),
+            (ry * 0.10, 1.00),
+            (ry * 0.45, 0.90),
+            (ry * 0.76, 0.66),
+            (ry * 0.94, 0.34),
+            (ry, 0.0),
+        ];
+        self.smooth_lathe_scaled(center, Vec3::Y, &profile, rx, rz, 16, color, material);
     }
 
     fn lerp_col(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
@@ -399,40 +581,7 @@ impl<'a> MeshWriter<'a> {
         ]
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn tri_grad_n(
-        &mut self,
-        a: Vec3,
-        b: Vec3,
-        c: Vec3,
-        normal: Vec3,
-        ca: [f32; 4],
-        cb: [f32; 4],
-        cc: [f32; 4],
-        material: [f32; 4],
-    ) {
-        let n = normal.normalize().to_array();
-        self.out.push(Vertex3D {
-            pos: a.to_array(),
-            normal: n,
-            color: ca,
-            material,
-        });
-        self.out.push(Vertex3D {
-            pos: b.to_array(),
-            normal: n,
-            color: cb,
-            material,
-        });
-        self.out.push(Vertex3D {
-            pos: c.to_array(),
-            normal: n,
-            color: cc,
-            material,
-        });
-    }
-
-    /// Smooth multi-segment rounded rolling ukiyo-e ridge curve with seamless horizontal shading.
+    /// Smooth multi-segment rounded rolling ukiyo-e ridge curve with interpolated normals.
     #[allow(clippy::too_many_arguments)]
     fn rolling_ridge(
         &mut self,
@@ -447,19 +596,27 @@ impl<'a> MeshWriter<'a> {
         col_shade: [f32; 4],
         material: [f32; 4],
     ) {
+        let span = (x1 - x0).max(1e-4);
         let ridge_h = |t: f32| -> f32 {
             // Smooth bell-shaped curve with subtle horizontal asymmetry.
-            let skewed = t.powf(skew).clamp(0.0, 1.0);
+            let skewed = t.clamp(0.0, 1.0).powf(skew);
             let s = (skewed * std::f32::consts::PI).sin().max(0.0);
             y_base + peak_h * s.powf(1.35)
         };
-        let n = Vec3::new(0.0, 0.24, 0.97).normalize().to_array();
+        let ridge_normal = |t: f32, is_top: bool| -> [f32; 3] {
+            let eps = 0.015;
+            let dh_dt = (ridge_h((t + eps).min(1.0)) - ridge_h((t - eps).max(0.0)))
+                / (((t + eps).min(1.0) - (t - eps).max(0.0)).max(1e-4));
+            let slope_x = dh_dt / span;
+            let ny = if is_top { 0.42 } else { 0.16 };
+            Vec3::new(-slope_x * 0.52, ny, 0.90).normalize().to_array()
+        };
 
         for i in 0..segs {
             let t0 = i as f32 / segs as f32;
             let t1 = (i + 1) as f32 / segs as f32;
-            let xa = x0 + (x1 - x0) * t0;
-            let xb = x0 + (x1 - x0) * t1;
+            let xa = x0 + span * t0;
+            let xb = x0 + span * t1;
             let ya = ridge_h(t0);
             let yb = ridge_h(t1);
 
@@ -469,40 +626,44 @@ impl<'a> MeshWriter<'a> {
             let tb = Vec3::new(xb, yb, z_plane);
             let ca = Self::lerp_col(col_lit, col_shade, t0);
             let cb = Self::lerp_col(col_lit, col_shade, t1);
+            let nba = ridge_normal(t0, false);
+            let nbb = ridge_normal(t1, false);
+            let nta = ridge_normal(t0, true);
+            let ntb = ridge_normal(t1, true);
 
             self.out.push(Vertex3D {
                 pos: ba.to_array(),
-                normal: n,
+                normal: nba,
                 color: ca,
                 material,
             });
             self.out.push(Vertex3D {
                 pos: bb.to_array(),
-                normal: n,
+                normal: nbb,
                 color: cb,
                 material,
             });
             self.out.push(Vertex3D {
                 pos: tb.to_array(),
-                normal: n,
+                normal: ntb,
                 color: cb,
                 material,
             });
             self.out.push(Vertex3D {
                 pos: ba.to_array(),
-                normal: n,
+                normal: nba,
                 color: ca,
                 material,
             });
             self.out.push(Vertex3D {
                 pos: tb.to_array(),
-                normal: n,
+                normal: ntb,
                 color: cb,
                 material,
             });
             self.out.push(Vertex3D {
                 pos: ta.to_array(),
-                normal: n,
+                normal: nta,
                 color: ca,
                 material,
             });
@@ -693,21 +854,21 @@ fn build_ema_markers(
         // Subtle dark-wood gabled roof cap overhanging the plaque.
         let overhang = 0.08;
         let cap_h = 0.05;
-        op.prism_segment(
+        op.smooth_prism_segment(
             Vec3::new(cx - hw - overhang, y_eave - 0.02, z),
             Vec3::new(cx, y_peak + cap_h, z),
             0.055,
             0.055,
-            4,
+            10,
             roof_c,
             mat,
         );
-        op.prism_segment(
+        op.smooth_prism_segment(
             Vec3::new(cx + hw + overhang, y_eave - 0.02, z),
             Vec3::new(cx, y_peak + cap_h, z),
             0.055,
             0.055,
-            4,
+            10,
             roof_c,
             mat,
         );
@@ -715,7 +876,7 @@ fn build_ema_markers(
         // Vermilion hanging cord looped above the apex (with delicate brass knot feel).
         let anchor = Vec3::new(marker.world_x, y_peak + 0.56, z);
         let hole = Vec3::new(cx, y_peak - 0.02, z);
-        op.prism_segment(anchor, hole, 0.020, 0.020, 5, cord_c, mat_cord);
+        op.smooth_prism_segment(anchor, hole, 0.020, 0.020, 10, cord_c, mat_cord);
         op.box_3d(
             Vec3::new(cx - 0.045, y_peak + 0.05, z - 0.045),
             Vec3::new(cx + 0.045, y_peak + 0.12, z + 0.045),
@@ -782,138 +943,117 @@ fn build_layer1_sky_and_mountains(
         let cx = fuji_base + offset * fuji_span;
         let z_fuji = -16.4;
         let y_base = -0.8;
-        let y_mid = 4.2;
-        let y_snow = 6.9;
         let y_top = 10.4;
-
-        let base_l = Vec3::new(cx - 14.0, y_base, z_fuji);
-        let base_c = Vec3::new(cx, y_base, z_fuji);
-        let base_r = Vec3::new(cx + 14.0, y_base, z_fuji);
-
-        let mid_l = Vec3::new(cx - 6.8, y_mid, z_fuji);
-        let mid_c = Vec3::new(cx, y_mid, z_fuji);
-        let mid_r = Vec3::new(cx + 6.8, y_mid, z_fuji);
-
-        let snow_l = Vec3::new(cx - 3.65, y_snow, z_fuji + 0.02);
-        let snow_c_hi = Vec3::new(cx - 0.85, y_snow + 0.25, z_fuji + 0.02);
-        let snow_c_mid = Vec3::new(cx, y_snow - 0.55, z_fuji + 0.02);
-        let snow_c_lo = Vec3::new(cx + 0.95, y_snow + 0.18, z_fuji + 0.02);
-        let snow_r = Vec3::new(cx + 3.65, y_snow, z_fuji + 0.02);
-
-        let crater_l = Vec3::new(cx - 1.15, y_top, z_fuji + 0.02);
-        let crater_r = Vec3::new(cx + 1.15, y_top, z_fuji + 0.02);
-        let crater_c = Vec3::new(cx, y_top - 0.16, z_fuji + 0.02);
-
         let body_mat = [0.10, 0.52, 0.0, 0.0];
         let snow_mat = [0.22, 0.36, 0.0, 0.0];
-        let fuji_n = Vec3::new(0.0, 0.22, 0.975).normalize();
-        let mtn_c_mid = MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.5);
-        let snow_c_mid_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.5);
 
-        // Lower volcanic skirt with smooth horizontal shading (no vertical center crease).
-        op.tri_grad_n(
-            base_l, base_c, mid_c, fuji_n, mtn_mid_c, mtn_c_mid, mtn_c_mid, body_mat,
-        );
-        op.tri_grad_n(
-            base_l, mid_c, mid_l, fuji_n, mtn_mid_c, mtn_c_mid, mtn_mid_c, body_mat,
-        );
-        op.tri_grad_n(
-            base_c, base_r, mid_r, fuji_n, mtn_c_mid, mtn_far_c, mtn_far_c, body_mat,
-        );
-        op.tri_grad_n(
-            base_c, mid_r, mid_c, fuji_n, mtn_c_mid, mtn_far_c, mtn_c_mid, body_mat,
-        );
+        // Multi-segment smooth concave Mt. Fuji profile with interpolated vertex normals.
+        let cols = 18usize;
+        let rows = 5usize;
+        let crater_hw = 1.15;
+        let base_hw = 14.0;
+        let fuji_half_w = |v: f32| -> f32 {
+            // Concave volcanic skirt curve from wide base (v=0) to crater rim (v=1).
+            crater_hw + (base_hw - crater_hw) * (1.0 - v).powf(2.15)
+        };
+        let snow_edge_v = |u: f32| -> f32 {
+            // Scalloped natural snowline dipping gently across the cone.
+            0.69 + 0.045 * (u * std::f32::consts::PI * 3.0).cos() - 0.03 * (1.0 - u.abs())
+        };
+        let fuji_pt = |u: f32, v: f32, z_off: f32| -> Vec3 {
+            let hw = fuji_half_w(v);
+            let crater_dip = if v > 0.99 { -0.16 * (1.0 - u * u) } else { 0.0 };
+            Vec3::new(
+                cx + u * hw,
+                y_base + (y_top - y_base) * v + crater_dip,
+                z_fuji + z_off,
+            )
+        };
+        let fuji_n = |u: f32, v: f32| -> [f32; 3] {
+            Vec3::new(u * 0.52, 0.22 + (1.0 - v) * 0.16, 0.86)
+                .normalize()
+                .to_array()
+        };
 
-        // Middle shoulder meeting snow edge seamlessly.
-        op.tri_grad_n(
-            mid_l, mid_c, snow_c_mid, fuji_n, mtn_mid_c, mtn_c_mid, mtn_c_mid, body_mat,
-        );
-        op.tri_grad_n(
-            mid_l, snow_c_mid, snow_l, fuji_n, mtn_mid_c, mtn_c_mid, mtn_mid_c, body_mat,
-        );
-        op.tri_grad_n(
-            mid_c, mid_r, snow_r, fuji_n, mtn_c_mid, mtn_far_c, mtn_far_c, body_mat,
-        );
-        op.tri_grad_n(
-            mid_c, snow_r, snow_c_mid, fuji_n, mtn_c_mid, mtn_far_c, mtn_c_mid, body_mat,
-        );
-        op.tri_grad_n(
-            snow_l,
-            snow_c_mid,
-            snow_c_hi,
-            fuji_n,
-            mtn_mid_c,
-            mtn_c_mid,
-            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.35),
-            body_mat,
-        );
-        op.tri_grad_n(
-            snow_c_mid,
-            snow_r,
-            snow_c_lo,
-            fuji_n,
-            mtn_c_mid,
-            mtn_far_c,
-            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.65),
-            body_mat,
-        );
+        for r in 0..rows {
+            let va = r as f32 / rows as f32;
+            let vb = (r + 1) as f32 / rows as f32;
+            for c in 0..cols {
+                let ua = -1.0 + 2.0 * (c as f32 / cols as f32);
+                let ub = -1.0 + 2.0 * ((c + 1) as f32 / cols as f32);
+                let u_mid = (ua + ub) * 0.5;
+                let sline = snow_edge_v(u_mid);
 
-        // Flush scalloped snow cap with soft continuous shading across crater rim.
-        let s_hi_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.32);
-        let s_lo_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.68);
-        op.tri_grad_n(
-            snow_l, snow_c_hi, crater_l, fuji_n, snow_c, s_hi_col, snow_c, snow_mat,
-        );
-        op.tri_grad_n(
-            snow_c_hi,
-            snow_c_mid,
-            crater_c,
-            fuji_n,
-            s_hi_col,
-            snow_c_mid_col,
-            snow_c_mid_col,
-            snow_mat,
-        );
-        op.tri_grad_n(
-            snow_c_hi,
-            crater_c,
-            crater_l,
-            fuji_n,
-            s_hi_col,
-            snow_c_mid_col,
-            snow_c,
-            snow_mat,
-        );
-        op.tri_grad_n(
-            snow_c_mid,
-            snow_c_lo,
-            crater_c,
-            fuji_n,
-            snow_c_mid_col,
-            s_lo_col,
-            snow_c_mid_col,
-            snow_mat,
-        );
-        op.tri_grad_n(
-            snow_c_lo,
-            crater_r,
-            crater_c,
-            fuji_n,
-            s_lo_col,
-            snow_shade_c,
-            snow_c_mid_col,
-            snow_mat,
-        );
-        op.tri_grad_n(
-            snow_c_lo,
-            snow_r,
-            crater_r,
-            fuji_n,
-            s_lo_col,
-            snow_shade_c,
-            snow_shade_c,
-            snow_mat,
-        );
+                let push_quad =
+                    |out: &mut Vec<Vertex3D>, u0: f32, u1: f32, v0: f32, v1: f32, is_snow: bool| {
+                        let z_off = if is_snow { 0.02 } else { 0.0 };
+                        let mat = if is_snow { snow_mat } else { body_mat };
+                        let col_a = if is_snow {
+                            MeshWriter::lerp_col(snow_c, snow_shade_c, (u0 + 1.0) * 0.5)
+                        } else {
+                            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, (u0 + 1.0) * 0.5)
+                        };
+                        let col_b = if is_snow {
+                            MeshWriter::lerp_col(snow_c, snow_shade_c, (u1 + 1.0) * 0.5)
+                        } else {
+                            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, (u1 + 1.0) * 0.5)
+                        };
+                        let p0 = fuji_pt(u0, v0, z_off).to_array();
+                        let p1 = fuji_pt(u1, v0, z_off).to_array();
+                        let p2 = fuji_pt(u1, v1, z_off).to_array();
+                        let p3 = fuji_pt(u0, v1, z_off).to_array();
+                        let n0 = fuji_n(u0, v0);
+                        let n1 = fuji_n(u1, v0);
+                        let n2 = fuji_n(u1, v1);
+                        let n3 = fuji_n(u0, v1);
+                        out.push(Vertex3D {
+                            pos: p0,
+                            normal: n0,
+                            color: col_a,
+                            material: mat,
+                        });
+                        out.push(Vertex3D {
+                            pos: p1,
+                            normal: n1,
+                            color: col_b,
+                            material: mat,
+                        });
+                        out.push(Vertex3D {
+                            pos: p2,
+                            normal: n2,
+                            color: col_b,
+                            material: mat,
+                        });
+                        out.push(Vertex3D {
+                            pos: p0,
+                            normal: n0,
+                            color: col_a,
+                            material: mat,
+                        });
+                        out.push(Vertex3D {
+                            pos: p2,
+                            normal: n2,
+                            color: col_b,
+                            material: mat,
+                        });
+                        out.push(Vertex3D {
+                            pos: p3,
+                            normal: n3,
+                            color: col_a,
+                            material: mat,
+                        });
+                    };
+
+                if vb <= sline {
+                    push_quad(op.out, ua, ub, va, vb, false);
+                } else if va >= sline {
+                    push_quad(op.out, ua, ub, va, vb, true);
+                } else {
+                    push_quad(op.out, ua, ub, va, sline, false);
+                    push_quad(op.out, ua, ub, sline, vb, true);
+                }
+            }
+        }
     }
 
     // Layered rolling misty mountain range with smooth ukiyo-e ridge curves (z = -14..-11.6).
@@ -1108,12 +1248,12 @@ fn build_layer2_midground(
                 cur_y += h + 0.24 * s;
             }
             // Roof spire (sōrin).
-            op.prism_segment(
+            op.smooth_prism_segment(
                 Vec3::new(bx, cur_y, z),
                 Vec3::new(bx, cur_y + 1.05, z),
                 0.08,
                 0.02,
-                6,
+                16,
                 roof_c,
                 [0.0, 0.28, 0.0, 0.0],
             );
@@ -1295,14 +1435,14 @@ fn build_layer3_gameplay(
                 );
                 let r0 = 0.095 - 0.032 * (i as f32 / segs as f32);
                 let r1 = 0.095 - 0.032 * t;
-                op.prism_segment(cur, next, r0, r1, 6, stalk_c, [0.0, 0.14, 0.0, 0.0]);
+                op.smooth_prism_segment(cur, next, r0, r1, 16, stalk_c, [0.0, 0.14, 0.0, 0.0]);
                 // Bamboo joint node ring.
-                op.prism_segment(
+                op.smooth_prism_segment(
                     next.add(Vec3::new(0.0, -0.02, 0.0)),
                     next.add(Vec3::new(0.0, 0.03, 0.0)),
                     r1 * 1.24,
                     r1 * 1.18,
-                    6,
+                    16,
                     node_c,
                     [0.0, 0.14, 0.0, 0.0],
                 );
@@ -1453,38 +1593,38 @@ fn build_layer3_gameplay(
             let gap_top = gate.gap_center_y + gate.gap_half_height;
             let gap_bottom = gate.gap_center_y - gate.gap_half_height;
 
-            // Twin 12-sided tapered cylindrical vermilion pillars forming an authentic 3D Torii arch.
+            // Twin 16-sided smooth tapered cylindrical vermilion pillars forming an authentic 3D Torii arch.
             if gap_bottom > WATER_Y {
                 for z in [z_back, z_front] {
                     // Rounded stone base plinth (*kamebara*).
-                    op.prism_segment(
+                    op.smooth_prism_segment(
                         Vec3::new(gate.x, WATER_Y - 0.04, z),
                         Vec3::new(gate.x, WATER_Y + 0.38, z),
                         hw * 1.18,
                         hw * 1.02,
-                        12,
+                        16,
                         stone_c,
                         [0.0, 0.14, 0.0, 0.0],
                     );
-                    op.prism_segment(
+                    op.smooth_prism_segment(
                         Vec3::new(gate.x, WATER_Y + 0.34, z),
-                        Vec3::new(gate.x, gap_bottom, z),
+                        Vec3::new(gate.x, gap_bottom - 0.22, z),
                         hw * 0.90,
                         hw * 0.78,
-                        12,
+                        16,
                         torii_c,
                         [0.0, 0.12, 0.0, 0.0],
                     );
                 }
-                // Lower cross-sill connecting twin pillars cleanly at exact bottom hitbox edge.
+                // Lower cross-sill with dark trim seated cleanly proud on top (no coplanar z-fighting).
                 op.box_3d(
-                    Vec3::new(gate.x - hw - 0.14, gap_bottom - 0.22, z_back - 0.26),
-                    Vec3::new(gate.x + hw + 0.14, gap_bottom, z_front + 0.26),
+                    Vec3::new(gate.x - hw - 0.14, gap_bottom - 0.24, z_back - 0.26),
+                    Vec3::new(gate.x + hw + 0.14, gap_bottom - 0.07, z_front + 0.26),
                     torii_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
                 op.box_3d(
-                    Vec3::new(gate.x - hw - 0.18, gap_bottom - 0.08, z_back - 0.30),
+                    Vec3::new(gate.x - hw - 0.18, gap_bottom - 0.07, z_back - 0.30),
                     Vec3::new(gate.x + hw + 0.18, gap_bottom, z_front + 0.30),
                     cap_c,
                     [0.0, 0.12, 0.0, 0.0],
@@ -1492,90 +1632,131 @@ fn build_layer3_gameplay(
             }
 
             if gap_top < CEILING_Y {
-                // Upper frame: twin 12-sided tapered pillars rising to a gracefully curved upturned kasagi.
+                // Upper frame: twin 16-sided smooth tapered pillars rising to a gracefully curved upturned kasagi.
                 let beam_top_y = (CEILING_Y + 0.35).max(gap_top + 1.05);
                 for z in [z_back, z_front] {
-                    op.prism_segment(
-                        Vec3::new(gate.x, gap_top + 0.16, z),
+                    op.smooth_prism_segment(
+                        Vec3::new(gate.x, gap_top + 0.20, z),
                         Vec3::new(gate.x, beam_top_y - 0.12, z),
                         hw * 0.84,
                         hw * 0.74,
-                        12,
+                        16,
                         torii_c,
                         [0.0, 0.12, 0.0, 0.0],
                     );
                 }
-                // Lower edge marker beam right at exact `gap_top` hitbox edge.
-                op.box_3d(
-                    Vec3::new(gate.x - hw - 0.24, gap_top, z_back - 0.34),
-                    Vec3::new(gate.x + hw + 0.24, gap_top + 0.22, z_front + 0.34),
-                    torii_c,
-                    [0.0, 0.12, 0.0, 0.0],
-                );
+                // Lower edge marker beam with dark trim seated cleanly proud underneath (no coplanar z-fighting).
                 op.box_3d(
                     Vec3::new(gate.x - hw - 0.26, gap_top, z_back - 0.36),
                     Vec3::new(gate.x + hw + 0.26, gap_top + 0.07, z_front + 0.36),
                     cap_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
-                // Gracefully curved upturned multi-segment *kasagi* & dark *shimaki* cap.
-                let segs = 7usize;
-                let span_z = (z_front + 0.82) - (z_back - 0.82);
-                let z0 = z_back - 0.82;
+                op.box_3d(
+                    Vec3::new(gate.x - hw - 0.24, gap_top + 0.07, z_back - 0.34),
+                    Vec3::new(gate.x + hw + 0.24, gap_top + 0.22, z_front + 0.34),
+                    torii_c,
+                    [0.0, 0.12, 0.0, 0.0],
+                );
+                // Gracefully arched upturned multi-segment *kasagi* & dark *shimaki* cap with smooth normals & beveled ends.
+                let segs = 12usize;
+                let span_z = (z_front + 0.86) - (z_back - 0.86);
+                let z0 = z_back - 0.86;
                 let hw_k = hw + 0.44;
+                let arch_lift = |t: f32| -> f32 {
+                    let u = t * 2.0 - 1.0;
+                    u * u * u.abs() * 0.06 + u * u * 0.28
+                };
+                let arch_slope_n = |t: f32, sign_y: f32| -> Vec3 {
+                    let eps = 0.02;
+                    let dl = arch_lift((t + eps).min(1.0)) - arch_lift((t - eps).max(0.0));
+                    let dz = (((t + eps).min(1.0) - (t - eps).max(0.0)).max(1e-4)) * span_z;
+                    Vec3::new(0.0, sign_y, -sign_y * (dl / dz)).normalize()
+                };
+                let mat_t = [0.0, 0.12, 0.0, 0.0];
                 for s in 0..segs {
                     let t0 = s as f32 / segs as f32;
                     let t1 = (s + 1) as f32 / segs as f32;
-                    let u0 = t0 * 2.0 - 1.0;
-                    let u1 = t1 * 2.0 - 1.0;
-                    let lift0 = u0 * u0 * 0.28;
-                    let lift1 = u1 * u1 * 0.28;
+                    let u0 = (t0 * 2.0 - 1.0).abs();
+                    let u1 = (t1 * 2.0 - 1.0).abs();
+                    let lift0 = arch_lift(t0);
+                    let lift1 = arch_lift(t1);
                     let za = z0 + span_z * t0;
                     let zb = z0 + span_z * t1;
                     let ya = beam_top_y - 0.18 + lift0;
                     let yb = beam_top_y - 0.18 + lift1;
                     let xm0 = gate.x - hw_k;
                     let xm1 = gate.x + hw_k;
-                    let h_beam = 0.24;
-                    let h_cap = 0.14;
+                    let h_beam0 = 0.24 - (u0.powf(4.0)) * 0.04;
+                    let h_beam1 = 0.24 - (u1.powf(4.0)) * 0.04;
+                    let h_cap0 = 0.14 - (u0.powf(4.0)) * 0.03;
+                    let h_cap1 = 0.14 - (u1.powf(4.0)) * 0.03;
 
-                    // Vermilion kasagi segment (front, back, bottom, sides).
+                    // Vermilion kasagi segment with smooth arch-following normals.
                     let a00 = Vec3::new(xm0, ya, za);
                     let a10 = Vec3::new(xm1, ya, za);
-                    let a11 = Vec3::new(xm1, ya + h_beam, za);
-                    let a01 = Vec3::new(xm0, ya + h_beam, za);
+                    let a11 = Vec3::new(xm1, ya + h_beam0, za);
+                    let a01 = Vec3::new(xm0, ya + h_beam0, za);
                     let b00 = Vec3::new(xm0, yb, zb);
                     let b10 = Vec3::new(xm1, yb, zb);
-                    let b11 = Vec3::new(xm1, yb + h_beam, zb);
-                    let b01 = Vec3::new(xm0, yb + h_beam, zb);
-                    op.quad(a00, b00, b01, a01, torii_c, [0.0, 0.12, 0.0, 0.0]);
-                    op.quad(b10, a10, a11, b11, torii_c, [0.0, 0.12, 0.0, 0.0]);
-                    op.quad(a00, a10, b10, b00, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                    let b11 = Vec3::new(xm1, yb + h_beam1, zb);
+                    let b01 = Vec3::new(xm0, yb + h_beam1, zb);
+                    let nb_a = arch_slope_n(t0, -1.0);
+                    let nb_b = arch_slope_n(t1, -1.0);
+                    op.quad(a00, b00, b01, a01, torii_c, mat_t);
+                    op.quad(b10, a10, a11, b11, torii_c, mat_t);
+                    op.quad_smooth(a00, a10, b10, b00, nb_a, nb_a, nb_b, nb_b, torii_c, mat_t);
                     if s == 0 {
-                        op.quad(a10, a00, a01, a11, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                        op.quad(a10, a00, a01, a11, torii_c, mat_t);
                     }
                     if s + 1 == segs {
-                        op.quad(b00, b10, b11, b01, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                        op.quad(b00, b10, b11, b01, torii_c, mat_t);
                     }
 
-                    // Dark curved shimaki crown resting seamlessly on top.
+                    // Dark curved shimaki crown resting seamlessly on top with smooth upturned normals.
                     let c_pad = 0.06;
-                    let c00 = Vec3::new(xm0 - c_pad, ya + h_beam, za);
-                    let c10 = Vec3::new(xm1 + c_pad, ya + h_beam, za);
-                    let c11 = Vec3::new(xm1 + c_pad, ya + h_beam + h_cap, za);
-                    let c01 = Vec3::new(xm0 - c_pad, ya + h_beam + h_cap, za);
-                    let d00 = Vec3::new(xm0 - c_pad, yb + h_beam, zb);
-                    let d10 = Vec3::new(xm1 + c_pad, yb + h_beam, zb);
-                    let d11 = Vec3::new(xm1 + c_pad, yb + h_beam + h_cap, zb);
-                    let d01 = Vec3::new(xm0 - c_pad, yb + h_beam + h_cap, zb);
-                    op.quad(c00, d00, d01, c01, cap_c, [0.0, 0.12, 0.0, 0.0]);
-                    op.quad(d10, c10, c11, d11, cap_c, [0.0, 0.12, 0.0, 0.0]);
-                    op.quad(c01, d01, d11, c11, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                    let c00 = Vec3::new(xm0 - c_pad, ya + h_beam0, za);
+                    let c10 = Vec3::new(xm1 + c_pad, ya + h_beam0, za);
+                    let c11 = Vec3::new(xm1 + c_pad, ya + h_beam0 + h_cap0, za);
+                    let c01 = Vec3::new(xm0 - c_pad, ya + h_beam0 + h_cap0, za);
+                    let d00 = Vec3::new(xm0 - c_pad, yb + h_beam1, zb);
+                    let d10 = Vec3::new(xm1 + c_pad, yb + h_beam1, zb);
+                    let d11 = Vec3::new(xm1 + c_pad, yb + h_beam1 + h_cap1, zb);
+                    let d01 = Vec3::new(xm0 - c_pad, yb + h_beam1 + h_cap1, zb);
+                    let nt_a = arch_slope_n(t0, 1.0);
+                    let nt_b = arch_slope_n(t1, 1.0);
+                    op.quad(c00, d00, d01, c01, cap_c, mat_t);
+                    op.quad(d10, c10, c11, d11, cap_c, mat_t);
+                    op.quad_smooth(c01, d01, d11, c11, nt_a, nt_b, nt_b, nt_a, cap_c, mat_t);
                     if s == 0 {
-                        op.quad(c10, c00, c01, c11, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                        // Softly beveled end cap facing -Z.
+                        let bevel_z = za - 0.07;
+                        let e00 = Vec3::new(xm0 - c_pad * 0.4, ya + h_beam0 + 0.02, bevel_z);
+                        let e10 = Vec3::new(xm1 + c_pad * 0.4, ya + h_beam0 + 0.02, bevel_z);
+                        let e11 =
+                            Vec3::new(xm1 + c_pad * 0.4, ya + h_beam0 + h_cap0 - 0.02, bevel_z);
+                        let e01 =
+                            Vec3::new(xm0 - c_pad * 0.4, ya + h_beam0 + h_cap0 - 0.02, bevel_z);
+                        op.quad(c10, c00, e00, e10, cap_c, mat_t);
+                        op.quad(c01, c11, e11, e01, cap_c, mat_t);
+                        op.quad(c00, c01, e01, e00, cap_c, mat_t);
+                        op.quad(c11, c10, e10, e11, cap_c, mat_t);
+                        op.quad(e10, e00, e01, e11, cap_c, mat_t);
                     }
                     if s + 1 == segs {
-                        op.quad(d00, d10, d11, d01, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                        // Softly beveled end cap facing +Z.
+                        let bevel_z = zb + 0.07;
+                        let e00 = Vec3::new(xm0 - c_pad * 0.4, yb + h_beam1 + 0.02, bevel_z);
+                        let e10 = Vec3::new(xm1 + c_pad * 0.4, yb + h_beam1 + 0.02, bevel_z);
+                        let e11 =
+                            Vec3::new(xm1 + c_pad * 0.4, yb + h_beam1 + h_cap1 - 0.02, bevel_z);
+                        let e01 =
+                            Vec3::new(xm0 - c_pad * 0.4, yb + h_beam1 + h_cap1 - 0.02, bevel_z);
+                        op.quad(d00, d10, e10, e00, cap_c, mat_t);
+                        op.quad(d11, d01, e01, e11, cap_c, mat_t);
+                        op.quad(d01, d00, e00, e01, cap_c, mat_t);
+                        op.quad(d10, d11, e11, e10, cap_c, mat_t);
+                        op.quad(e00, e10, e11, e01, cap_c, mat_t);
                     }
                 }
             }
@@ -1652,7 +1833,7 @@ fn build_layer3_gameplay(
         }
     }
 
-    // 4. 3D Hanging Lanterns (*Chōchin*) swinging by `lantern.angle`.
+    // 4. 3D Hanging Lanterns (*Chōchin*) swinging by `lantern.angle` with cords extending off-screen.
     for lantern in &snapshot.lanterns {
         if lantern.x < vis_min_x - 2.0 || lantern.x > vis_max_x + 2.0 {
             continue;
@@ -1660,11 +1841,9 @@ fn build_layer3_gameplay(
         let (sa, ca) = lantern.angle.sin_cos();
         let up = Vec3::new(-sa, ca, 0.0);
         let center = Vec3::new(lantern.x, lantern.y, 0.0);
-        let anchor = Vec3::new(lantern.anchor_x, lantern.anchor_y, 0.0);
         let top = center.add(up.scale(LANTERN_RADIUS * 0.96));
-        let mid_hi = center.add(up.scale(LANTERN_RADIUS * 0.42));
-        let mid_lo = center.add(up.scale(-LANTERN_RADIUS * 0.42));
-        let bot = center.add(up.scale(-LANTERN_RADIUS * 0.96));
+        let top_hook = top.add(up.scale(0.08));
+        let cord_top_y = 18.0_f32;
 
         {
             let mut op = MeshWriter::new(&mut mesh.opaque, is_srgb);
@@ -1672,74 +1851,77 @@ fn build_layer3_gameplay(
             let lantern_c = op.col(pal.lantern_body, 1.0);
             let rib_c = op.col(pal.torii_shadow, 1.0);
             let emissive = 0.55 + pal.lantern_glow * 0.45;
+            let rope_mat = [0.0, 0.10, 0.0, 0.0];
 
-            op.prism_segment(anchor, top, 0.022, 0.022, 5, rope_c, [0.0, 0.10, 0.0, 0.0]);
-            // Top & bottom dark wooden rims.
-            op.prism_segment(
-                top,
-                top.add(up.scale(0.09)),
-                LANTERN_RADIUS * 0.56,
-                LANTERN_RADIUS * 0.48,
-                8,
-                rope_c,
-                [0.0, 0.10, 0.0, 0.0],
+            // Gently curved suspension cord running continuously up past viewport top (`y = 18.0`).
+            let p0 = top_hook;
+            let p1 = Vec3::new(
+                lantern.anchor_x,
+                lantern.anchor_y.clamp(p0.y + 0.5, cord_top_y - 0.5),
+                0.0,
             );
-            op.prism_segment(
-                bot.add(up.scale(-0.09)),
-                bot,
-                LANTERN_RADIUS * 0.42,
-                LANTERN_RADIUS * 0.52,
-                8,
-                rope_c,
-                [0.0, 0.10, 0.0, 0.0],
-            );
-            // Octagonal ribbed paper body.
-            op.prism_segment(
-                bot,
-                mid_lo,
-                LANTERN_RADIUS * 0.54,
-                LANTERN_RADIUS * 0.86,
-                8,
+            let p2 = Vec3::new(lantern.anchor_x, cord_top_y, 0.0);
+            let cord_segs = 8usize;
+            for s in 0..cord_segs {
+                let t0 = s as f32 / cord_segs as f32;
+                let t1 = (s + 1) as f32 / cord_segs as f32;
+                let bez = |t: f32| -> Vec3 {
+                    let u = 1.0 - t;
+                    p0.scale(u * u)
+                        .add(p1.scale(2.0 * u * t))
+                        .add(p2.scale(t * t))
+                };
+                op.smooth_prism_segment(bez(t0), bez(t1), 0.022, 0.022, 16, rope_c, rope_mat);
+            }
+
+            // Smooth 16-sided rounded oval *chōchin* paper body via surface of revolution.
+            let r = LANTERN_RADIUS;
+            let body_profile = [
+                (-r * 0.96, r * 0.46),
+                (-r * 0.80, r * 0.66),
+                (-r * 0.52, r * 0.82),
+                (-r * 0.22, r * 0.89),
+                (0.0, r * 0.91),
+                (r * 0.22, r * 0.89),
+                (r * 0.52, r * 0.82),
+                (r * 0.80, r * 0.66),
+                (r * 0.96, r * 0.46),
+            ];
+            op.smooth_lathe(
+                center,
+                up,
+                &body_profile,
+                16,
                 lantern_c,
                 [emissive, 0.06, 0.0, 0.0],
             );
-            op.prism_segment(
-                mid_lo,
-                mid_hi,
-                LANTERN_RADIUS * 0.86,
-                LANTERN_RADIUS * 0.86,
-                8,
-                lantern_c,
-                [emissive, 0.06, 0.0, 0.0],
-            );
-            op.prism_segment(
-                mid_hi,
-                top,
-                LANTERN_RADIUS * 0.86,
-                LANTERN_RADIUS * 0.54,
-                8,
-                lantern_c,
-                [emissive, 0.06, 0.0, 0.0],
-            );
-            // Subtle horizontal bamboo rib accents.
-            op.prism_segment(
-                mid_lo.add(up.scale(-0.02)),
-                mid_lo.add(up.scale(0.02)),
-                LANTERN_RADIUS * 0.89,
-                LANTERN_RADIUS * 0.89,
-                8,
-                rib_c,
-                [0.2, 0.06, 0.0, 0.0],
-            );
-            op.prism_segment(
-                mid_hi.add(up.scale(-0.02)),
-                mid_hi.add(up.scale(0.02)),
-                LANTERN_RADIUS * 0.89,
-                LANTERN_RADIUS * 0.89,
-                8,
-                rib_c,
-                [0.2, 0.06, 0.0, 0.0],
-            );
+
+            // Top & bottom dark wooden rims with smooth rounded profiles.
+            let top_rim = [
+                (r * 0.93, r * 0.52),
+                (r * 0.97, r * 0.56),
+                (r * 1.05, r * 0.50),
+                (r * 1.07, 0.0),
+            ];
+            let bot_rim = [
+                (-r * 1.07, 0.0),
+                (-r * 1.05, r * 0.44),
+                (-r * 0.97, r * 0.52),
+                (-r * 0.93, r * 0.48),
+            ];
+            op.smooth_lathe(center, up, &top_rim, 16, rope_c, rope_mat);
+            op.smooth_lathe(center, up, &bot_rim, 16, rope_c, rope_mat);
+
+            // Subtle warm horizontal bamboo ribs hugging the rounded lantern silhouette.
+            let ribs = [
+                (-r * 0.48, r * 0.845),
+                (0.0, r * 0.925),
+                (r * 0.48, r * 0.845),
+            ];
+            for (ry, rr) in ribs {
+                let rib_profile = [(ry - 0.018, rr * 0.985), (ry, rr), (ry + 0.018, rr * 0.985)];
+                op.smooth_lathe(center, up, &rib_profile, 16, rib_c, [0.22, 0.06, 0.0, 0.0]);
+            }
         }
 
         // Translucent warm amber halo (restrained soft glow, stronger at Sunset/Night)
@@ -1910,29 +2092,59 @@ fn build_origami_crane(
     let hw = CRANE_VISUAL_HALF_W * 1.58;
     let hh = CRANE_VISUAL_HALF_H * 1.50;
     let (sp, cp) = crane.pitch.sin_cos();
+    let roll = (crane.vy * 0.045).clamp(-0.20, 0.20);
+    let (sr, cr) = roll.sin_cos();
 
     // Local crane coords: +X nose/forward, +Y up, +Z toward viewer (left wing near, right wing far).
+    // Apply subtle aerodynamic bank/roll around forward X axis, then pitch around Z.
     let xform = |p: Vec3| -> Vec3 {
+        let ry = p.y * cr - p.z * sr;
+        let rz = p.y * sr + p.z * cr;
         Vec3::new(
-            crane.x + p.x * cp - p.y * sp,
-            crane.y + p.x * sp + p.y * cp,
-            p.z,
+            crane.x + p.x * cp - ry * sp,
+            crane.y + p.x * sp + ry * cp,
+            rz,
         )
     };
 
-    // Wing articulation: dynamic flap + slight upward dihedral for crisp readability + dive tuck + stall flutter.
+    // 3-segment wave-articulated origami wing kinematics with aerodynamic phase follow-through.
     let dive_tuck = if crane.diving { 0.34 } else { 1.0 };
     let flutter = if crane.stalling {
         (time_s * 28.0).sin() * 0.36
     } else {
         0.0
     };
-    let raw_flap = (crane.wing_angle + 0.28) * dive_tuck + flutter;
-    let wing_span = if crane.diving { 0.68 } else { 1.24 };
-    let sweep_back = if crane.diving { -hw * 0.65 } else { -hw * 0.26 };
+    let vy_trail = (-crane.vy * 0.075).clamp(-0.34, 0.34);
+    let a0 = (crane.wing_angle + 0.26) * dive_tuck + flutter;
+    let a1 = (crane.wing_angle - 0.28 + vy_trail * 0.65) * dive_tuck + flutter * 1.15;
+    let a2 = (crane.wing_angle - 0.55 + vy_trail) * dive_tuck + flutter * 1.32;
 
-    let wing_lift = raw_flap.sin() * wing_span * 0.88 + if crane.diving { 0.05 } else { 0.18 };
-    let wing_z = raw_flap.cos().abs().max(0.38) * wing_span * 0.90;
+    let (seg0, seg1, seg2) = if crane.diving {
+        (0.24_f32, 0.22_f32, 0.20_f32)
+    } else {
+        (0.46_f32, 0.44_f32, 0.38_f32)
+    };
+    let sweep_mul = if crane.diving { 1.65 } else { 1.0 };
+    let dihedral = if crane.diving { 0.03 } else { 0.08 };
+
+    let step_y = |a: f32, l: f32| a.sin() * l * 0.88 + dihedral * l;
+    let step_z = |a: f32, l: f32| a.cos().abs().max(0.42) * l * 0.92;
+
+    let dy1 = step_y(a0, seg0);
+    let dz1 = step_z(a0, seg0);
+    let dx1 = -hw * 0.09 * sweep_mul;
+
+    let dy2 = dy1 + step_y(a1, seg1);
+    let dz2 = dz1 + step_z(a1, seg1);
+    let dx2 = dx1 - hw * 0.14 * sweep_mul;
+
+    let dy3 = dy2 + step_y(a2, seg2);
+    let dz3 = dz2 + step_z(a2, seg2);
+    let dx3 = dx2 - hw * 0.22 * sweep_mul;
+
+    // Gentle springy tail/neck follow-through.
+    let neck_flex = (crane.vy * 0.032).clamp(-0.14, 0.14) - (crane.wing_angle * 0.12).sin() * 0.04;
+    let tail_flex = (-crane.vy * 0.048).clamp(-0.18, 0.18) + (crane.wing_angle * 0.14).sin() * 0.05;
 
     // Core folded diamond body vertices.
     let nose_base = xform(Vec3::new(hw * 0.58, hh * 0.08, 0.0));
@@ -1954,63 +2166,71 @@ fn build_origami_crane(
     op.tri(flank_far, tail_base, belly, far_c, paper_mat);
     op.tri(nose_base, flank_far, belly, far_c, paper_mat);
 
-    // Elevated folded neck, head & vermilion beak/crown.
-    let neck_tip = xform(Vec3::new(hw * 0.96, hh * 0.68, 0.0));
-    let head_back = xform(Vec3::new(hw * 0.80, hh * 0.78, 0.0));
-    let beak_tip = xform(Vec3::new(hw * 1.32, hh * 0.52, 0.0));
+    // Elevated folded neck, head & vermilion beak/crown with subtle springy follow-through.
+    let neck_tip = xform(Vec3::new(hw * 0.96, hh * 0.68 + neck_flex, 0.0));
+    let head_back = xform(Vec3::new(hw * 0.80, hh * 0.78 + neck_flex, 0.0));
+    let beak_tip = xform(Vec3::new(hw * 1.32, hh * 0.52 + neck_flex * 1.25, 0.0));
 
     op.tri(nose_base, neck_tip, flank_near, upper_c, paper_mat);
     op.tri(neck_tip, nose_base, flank_far, far_c, paper_mat);
     op.tri(head_back, beak_tip, neck_tip, accent_c, paper_mat);
     op.tri(beak_tip, head_back, neck_tip, accent_c, paper_mat);
 
-    // Sweeping origami tail fin.
-    let tail_tip = xform(Vec3::new(-hw * 1.38, hh * 0.76, 0.0));
-    let tail_mid = xform(Vec3::new(-hw * 0.92, hh * 0.10, 0.0));
+    // Sweeping origami tail fin with gentle springy follow-through.
+    let tail_tip = xform(Vec3::new(-hw * 1.38, hh * 0.76 + tail_flex * 1.3, 0.0));
+    let tail_mid = xform(Vec3::new(-hw * 0.92, hh * 0.10 + tail_flex * 0.4, 0.0));
     op.tri(tail_base, tail_mid, tail_tip, body_c, paper_mat);
     op.tri(tail_mid, tail_base, tail_tip, far_c, paper_mat);
 
-    // Hinged near wing (+Z) — 2-segment origami fold.
-    let w_root_f = xform(Vec3::new(hw * 0.36, hh * 0.12, 0.18));
-    let w_root_b = xform(Vec3::new(-hw * 0.42, hh * 0.10, 0.16));
-    let w_mid_f = xform(Vec3::new(
-        hw * 0.10 + sweep_back * 0.25,
-        hh * 0.18 + wing_lift * 0.58,
-        0.18 + wing_z * 0.52,
+    // Hinged near wing (+Z) — 3-segment wave-articulated origami fold (root -> mid -> tip).
+    let w0_f = xform(Vec3::new(hw * 0.36, hh * 0.12, 0.18));
+    let w0_b = xform(Vec3::new(-hw * 0.42, hh * 0.10, 0.16));
+    let w1_f = xform(Vec3::new(hw * 0.20 + dx1, hh * 0.16 + dy1, 0.18 + dz1));
+    let w1_b = xform(Vec3::new(
+        -hw * 0.38 + dx1,
+        hh * 0.11 + dy1 * 0.88,
+        0.16 + dz1 * 0.94,
     ));
-    let w_mid_b = xform(Vec3::new(
-        -hw * 0.36 + sweep_back * 0.25,
-        hh * 0.12 + wing_lift * 0.48,
-        0.16 + wing_z * 0.48,
+    let w2_f = xform(Vec3::new(hw * 0.02 + dx2, hh * 0.20 + dy2, 0.18 + dz2));
+    let w2_b = xform(Vec3::new(
+        -hw * 0.30 + dx2,
+        hh * 0.14 + dy2 * 0.92,
+        0.16 + dz2 * 0.96,
     ));
-    let w_tip = xform(Vec3::new(sweep_back, hh * 0.24 + wing_lift, 0.20 + wing_z));
+    let w_tip = xform(Vec3::new(-hw * 0.14 + dx3, hh * 0.24 + dy3, 0.20 + dz3));
 
-    op.quad(w_root_b, w_root_f, w_mid_f, w_mid_b, upper_c, paper_mat);
-    op.quad(w_mid_b, w_root_b, w_root_f, w_mid_f, body_c, paper_mat);
-    op.tri(w_mid_b, w_mid_f, w_tip, upper_c, paper_mat);
-    op.tri(w_mid_f, w_mid_b, w_tip, body_c, paper_mat);
+    op.quad(w0_b, w0_f, w1_f, w1_b, upper_c, paper_mat);
+    op.quad(w1_b, w0_b, w0_f, w1_f, body_c, paper_mat);
+    op.quad(w1_b, w1_f, w2_f, w2_b, upper_c, paper_mat);
+    op.quad(w2_b, w1_b, w1_f, w2_f, body_c, paper_mat);
+    op.tri(w2_b, w2_f, w_tip, upper_c, paper_mat);
+    op.tri(w2_f, w2_b, w_tip, body_c, paper_mat);
 
-    // Hinged far wing (-Z).
-    let fw_root_f = xform(Vec3::new(hw * 0.36, hh * 0.12, -0.18));
-    let fw_root_b = xform(Vec3::new(-hw * 0.42, hh * 0.10, -0.16));
-    let fw_mid_f = xform(Vec3::new(
-        hw * 0.10 + sweep_back * 0.25,
-        hh * 0.18 + wing_lift * 0.58,
-        -0.18 - wing_z * 0.52,
+    // Hinged far wing (-Z) — 3-segment wave-articulated origami fold.
+    let fw0_f = xform(Vec3::new(hw * 0.36, hh * 0.12, -0.18));
+    let fw0_b = xform(Vec3::new(-hw * 0.42, hh * 0.10, -0.16));
+    let fw1_f = xform(Vec3::new(hw * 0.20 + dx1, hh * 0.16 + dy1, -0.18 - dz1));
+    let fw1_b = xform(Vec3::new(
+        -hw * 0.38 + dx1,
+        hh * 0.11 + dy1 * 0.88,
+        -0.16 - dz1 * 0.94,
     ));
-    let fw_mid_b = xform(Vec3::new(
-        -hw * 0.36 + sweep_back * 0.25,
-        hh * 0.12 + wing_lift * 0.48,
-        -0.16 - wing_z * 0.48,
+    let fw2_f = xform(Vec3::new(hw * 0.02 + dx2, hh * 0.20 + dy2, -0.18 - dz2));
+    let fw2_b = xform(Vec3::new(
+        -hw * 0.30 + dx2,
+        hh * 0.14 + dy2 * 0.92,
+        -0.16 - dz2 * 0.96,
     ));
-    let fw_tip = xform(Vec3::new(sweep_back, hh * 0.24 + wing_lift, -0.20 - wing_z));
+    let fw_tip = xform(Vec3::new(-hw * 0.14 + dx3, hh * 0.24 + dy3, -0.20 - dz3));
 
-    op.quad(fw_root_f, fw_root_b, fw_mid_b, fw_mid_f, far_c, paper_mat);
-    op.quad(fw_mid_f, fw_mid_b, fw_root_b, fw_root_f, far_c, paper_mat);
-    op.tri(fw_mid_f, fw_mid_b, fw_tip, far_c, paper_mat);
-    op.tri(fw_mid_b, fw_mid_f, fw_tip, body_c, paper_mat);
+    op.quad(fw0_f, fw0_b, fw1_b, fw1_f, far_c, paper_mat);
+    op.quad(fw1_f, fw1_b, fw0_b, fw0_f, far_c, paper_mat);
+    op.quad(fw1_f, fw1_b, fw2_b, fw2_f, far_c, paper_mat);
+    op.quad(fw2_f, fw2_b, fw1_b, fw1_f, body_c, paper_mat);
+    op.tri(fw2_f, fw2_b, fw_tip, far_c, paper_mat);
+    op.tri(fw2_b, fw2_f, fw_tip, body_c, paper_mat);
 
-    // Crisp subtle dark sumi fold crease along dorsal ridge & leading wing edge
+    // Crisp subtle dark sumi fold crease along dorsal ridge & 3-segment leading wing edge
     // so the origami silhouette stays unmistakably legible on `#F4EDE1` Dawn sky.
     op.prism_segment(
         tail_base,
@@ -2030,24 +2250,9 @@ fn build_origami_crane(
         crease_c,
         [0.0, 0.0, 0.0, 0.0],
     );
-    op.prism_segment(
-        w_root_f,
-        w_mid_f,
-        0.012,
-        0.012,
-        4,
-        crease_c,
-        [0.0, 0.0, 0.0, 0.0],
-    );
-    op.prism_segment(
-        w_mid_f,
-        w_tip,
-        0.012,
-        0.008,
-        4,
-        crease_c,
-        [0.0, 0.0, 0.0, 0.0],
-    );
+    op.prism_segment(w0_f, w1_f, 0.012, 0.012, 4, crease_c, [0.0, 0.0, 0.0, 0.0]);
+    op.prism_segment(w1_f, w2_f, 0.012, 0.010, 4, crease_c, [0.0, 0.0, 0.0, 0.0]);
+    op.prism_segment(w2_f, w_tip, 0.010, 0.007, 4, crease_c, [0.0, 0.0, 0.0, 0.0]);
 }
 
 fn build_layer5_foreground(
@@ -2300,6 +2505,110 @@ mod tests {
         assert!(
             max_z_dive < max_z_glide,
             "diving crane wings should tuck closer than gliding wings ({max_z_dive} vs {max_z_glide})"
+        );
+    }
+
+    #[test]
+    fn lantern_cords_extend_above_viewport_top() {
+        let sim = Simulation::new(42, GameMode::Classic);
+        let mut snap = sim.snapshot();
+        snap.lanterns.push(kaze_core::LanternSnapshot {
+            id: 999,
+            anchor_x: snap.crane.x + 4.0,
+            anchor_y: 10.0,
+            rope_len: 3.8,
+            angle: 0.14,
+            x: snap.crane.x + 4.35,
+            y: 6.2,
+        });
+        let mut fx = VisualEffects::new(false);
+        fx.reset(&snap);
+        let rig = fx.camera_rig(1280, 720);
+
+        let mut mesh = SceneMesh::default();
+        build_diorama_mesh(&snap, &fx, &rig, &[], true, &mut mesh);
+
+        // Lantern cords sit near z=0.0 with fog_weight 0.10 and emissive 0.0.
+        let max_cord_y = mesh
+            .opaque
+            .iter()
+            .filter(|v| {
+                v.material[0] == 0.0 && (v.material[1] - 0.10).abs() < 1e-4 && v.pos[2].abs() < 0.1
+            })
+            .map(|v| v.pos[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_cord_y >= 15.0,
+            "lantern suspension cords must extend above y=15.0, got {max_cord_y}"
+        );
+    }
+
+    #[test]
+    fn crane_has_three_segment_wings_and_responds_to_wing_angle_and_vy() {
+        let sim = Simulation::new(7, GameMode::Classic);
+        let mut base = sim.snapshot();
+        base.crane.wing_angle = 0.0;
+        base.crane.vy = 0.0;
+
+        let mut flapped = base.clone();
+        flapped.crane.wing_angle = 0.72;
+
+        let mut climbing = base.clone();
+        climbing.crane.vy = 4.2;
+
+        let pal = DioramaPalette::dawn();
+        let mut base_mesh = SceneMesh::default();
+        let mut flap_mesh = SceneMesh::default();
+        let mut climb_mesh = SceneMesh::default();
+        build_origami_crane(&base, &pal, 0.0, false, &mut base_mesh);
+        build_origami_crane(&flapped, &pal, 0.0, false, &mut flap_mesh);
+        build_origami_crane(&climbing, &pal, 0.0, false, &mut climb_mesh);
+
+        // Body (24) + neck/head (12) + tail (6) + two 3-segment double-sided wings (60)
+        // + 5 leading/dorsal crease prisms (120) = 222 vertices (vs 174 for 2-segment wings).
+        assert_eq!(base_mesh.opaque.len(), 222);
+        assert_eq!(base_mesh.opaque.len(), flap_mesh.opaque.len());
+        assert_eq!(base_mesh.opaque.len(), climb_mesh.opaque.len());
+
+        for v in base_mesh
+            .opaque
+            .iter()
+            .chain(flap_mesh.opaque.iter())
+            .chain(climb_mesh.opaque.iter())
+        {
+            assert!(v.normal.iter().all(|c| c.is_finite()));
+            let len =
+                (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2])
+                    .sqrt();
+            assert!((len - 1.0).abs() < 1e-3, "expected unit normal, got {len}");
+        }
+
+        let max_y = |m: &SceneMesh| {
+            m.opaque
+                .iter()
+                .map(|v| v.pos[1])
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let wing_delta_flap = base_mesh
+            .opaque
+            .iter()
+            .zip(flap_mesh.opaque.iter())
+            .map(|(a, b)| (a.pos[1] - b.pos[1]).abs())
+            .fold(0.0_f32, f32::max);
+        let wing_delta_vy = base_mesh
+            .opaque
+            .iter()
+            .zip(climb_mesh.opaque.iter())
+            .map(|(a, b)| (a.pos[1] - b.pos[1]).abs())
+            .fold(0.0_f32, f32::max);
+
+        assert!(
+            wing_delta_flap > 0.35 && max_y(&flap_mesh) > max_y(&base_mesh),
+            "wing_angle must visibly articulate the 3-segment crane wings (delta={wing_delta_flap})"
+        );
+        assert!(
+            wing_delta_vy > 0.08,
+            "vertical velocity must drive bank/roll and wave follow-through (delta={wing_delta_vy})"
         );
     }
 }

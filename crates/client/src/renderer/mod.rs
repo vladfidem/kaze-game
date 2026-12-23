@@ -15,6 +15,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::audio::AudioEngine;
+use crate::haptics;
 use crate::i18n::Locale;
 use crate::input::{FixedStepper, InputController};
 use crate::leaderboard::{
@@ -81,15 +82,19 @@ struct Renderer {
     configured: bool,
 }
 
+/// Caps device pixel ratio to avoid oversized render targets on 3x mobile screens.
+pub fn clamp_dpr(raw_dpr: f64) -> f64 {
+    if raw_dpr.is_finite() && raw_dpr > 0.0 {
+        raw_dpr.min(2.0)
+    } else {
+        1.0
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn viewport_physical_size() -> Option<(u32, u32)> {
     let win = web_sys::window()?;
-    let dpr = win.device_pixel_ratio();
-    let dpr = if dpr.is_finite() && dpr > 0.0 {
-        dpr
-    } else {
-        1.0
-    };
+    let dpr = clamp_dpr(win.device_pixel_ratio());
     let width = win.inner_width().ok()?.as_f64()?;
     let height = win.inner_height().ok()?.as_f64()?;
     if width <= 0.0 || height <= 0.0 {
@@ -1443,6 +1448,7 @@ impl ApplicationHandler<AppEvent> for App {
 
                 if !self.paused {
                     self.fx.update(&snapshot, &self.frame_events, frame_dt_s);
+                    haptics::trigger_haptics(&self.frame_events, self.fx.reduced_motion());
                 }
                 self.audio
                     .update(&snapshot, &self.frame_events, self.paused);
@@ -1551,6 +1557,19 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_dpr_caps_at_two_and_handles_invalid_values() {
+        assert_eq!(clamp_dpr(1.0), 1.0);
+        assert_eq!(clamp_dpr(1.5), 1.5);
+        assert_eq!(clamp_dpr(2.0), 2.0);
+        assert_eq!(clamp_dpr(3.0), 2.0);
+        assert_eq!(clamp_dpr(4.2), 2.0);
+        assert_eq!(clamp_dpr(0.0), 1.0);
+        assert_eq!(clamp_dpr(-2.0), 1.0);
+        assert_eq!(clamp_dpr(f64::NAN), 1.0);
+        assert_eq!(clamp_dpr(f64::INFINITY), 1.0);
+    }
 
     #[test]
     fn uniform_structs_are_16_byte_aligned() {
