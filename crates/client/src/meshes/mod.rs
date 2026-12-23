@@ -145,41 +145,60 @@ impl<'a> MeshWriter<'a> {
         top_col: [f32; 4],
         material: [f32; 4],
     ) {
+        self.quad_grad_4(
+            p0,
+            p1,
+            p2,
+            p3,
+            [bottom_col, bottom_col, top_col, top_col],
+            material,
+        );
+    }
+
+    fn quad_grad_4(
+        &mut self,
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        p3: Vec3,
+        cols: [[f32; 4]; 4],
+        material: [f32; 4],
+    ) {
         let n = Vec3::Z.to_array();
         self.out.push(Vertex3D {
             pos: p0.to_array(),
             normal: n,
-            color: bottom_col,
+            color: cols[0],
             material,
         });
         self.out.push(Vertex3D {
             pos: p1.to_array(),
             normal: n,
-            color: bottom_col,
+            color: cols[1],
             material,
         });
         self.out.push(Vertex3D {
             pos: p2.to_array(),
             normal: n,
-            color: top_col,
+            color: cols[2],
             material,
         });
         self.out.push(Vertex3D {
             pos: p0.to_array(),
             normal: n,
-            color: bottom_col,
+            color: cols[0],
             material,
         });
         self.out.push(Vertex3D {
             pos: p2.to_array(),
             normal: n,
-            color: top_col,
+            color: cols[2],
             material,
         });
         self.out.push(Vertex3D {
             pos: p3.to_array(),
             normal: n,
-            color: top_col,
+            color: cols[3],
             material,
         });
     }
@@ -408,62 +427,83 @@ fn build_layer1_sky_and_mountains(
     let x0 = rig.anchor_x - span_x;
     let x1 = rig.anchor_x + span_x;
 
-    // Sky gradient backdrop (pure emissive so exact palette colors shine cleanly).
+    // Sky gradient backdrop (pure emissive, generous vertical margin for tall portrait viewports).
     let sky_top_c = op.col(pal.sky_top, 1.0);
     let sky_hor_c = op.col(pal.sky_horizon, 1.0);
     op.quad_grad_y(
-        Vec3::new(x0, -2.5, bg_z),
-        Vec3::new(x1, -2.5, bg_z),
-        Vec3::new(x1, 18.5, bg_z),
-        Vec3::new(x0, 18.5, bg_z),
+        Vec3::new(x0, -8.0, bg_z),
+        Vec3::new(x1, -8.0, bg_z),
+        Vec3::new(x1, 26.0, bg_z),
+        Vec3::new(x0, 26.0, bg_z),
         sky_hor_c,
         sky_top_c,
         [1.0, 0.0, 0.0, 0.0],
     );
 
-    // Distant Mt. Fuji & layered mountain silhouettes.
+    // Distant Mt. Fuji — seamless concave volcanic cone with flush scalloped snow cap.
     let mtn_far_c = op.col(pal.mountain_far, 1.0);
     let mtn_mid_c = op.col(pal.mountain_mid, 1.0);
     let snow_c = op.col(pal.snow_cap, 1.0);
+    let snow_shade_c = op.col(
+        [
+            pal.snow_cap[0] * 0.90,
+            pal.snow_cap[1] * 0.92,
+            pal.snow_cap[2] * 0.95,
+        ],
+        1.0,
+    );
 
     // Slow parallax anchored to crane.x.
     let para_far = snapshot.crane.x * 0.08;
-    let fuji_span = 46.0;
+    let fuji_span = 48.0;
     let fuji_base = (((rig.anchor_x + para_far) / fuji_span).round()) * fuji_span - para_far;
     for offset in [-1.0, 0.0, 1.0] {
         let cx = fuji_base + offset * fuji_span;
-        let peak = Vec3::new(cx, 10.6, -16.4);
-        let ridge_y = 7.4;
-        // Faceted cone sides.
-        op.tri(
-            Vec3::new(cx - 12.5, -0.5, -16.6),
-            Vec3::new(cx, -0.5, -15.6),
-            Vec3::new(cx - 1.1, ridge_y, -16.3),
-            mtn_far_c,
-            [0.12, 0.58, 0.0, 0.0],
-        );
-        op.tri(
-            Vec3::new(cx, -0.5, -15.6),
-            Vec3::new(cx + 12.5, -0.5, -16.6),
-            Vec3::new(cx + 1.1, ridge_y, -16.3),
-            mtn_far_c,
-            [0.12, 0.58, 0.0, 0.0],
-        );
-        // Upper snow cap crown.
-        op.tri(
-            Vec3::new(cx - 4.2, ridge_y - 0.1, -16.25),
-            Vec3::new(cx, ridge_y - 0.7, -15.9),
-            Vec3::new(peak.x - 0.6, peak.y, peak.z),
-            snow_c,
-            [0.24, 0.42, 0.0, 0.0],
-        );
-        op.tri(
-            Vec3::new(cx, ridge_y - 0.7, -15.9),
-            Vec3::new(cx + 4.2, ridge_y - 0.1, -16.25),
-            Vec3::new(peak.x + 0.6, peak.y, peak.z),
-            snow_c,
-            [0.24, 0.42, 0.0, 0.0],
-        );
+        let z_peak = -16.2;
+        let z_base = -16.6;
+        let y_base = -0.8;
+        let y_mid = 4.2;
+        let y_snow = 6.9;
+        let y_top = 10.4;
+
+        let base_l = Vec3::new(cx - 14.0, y_base, z_base);
+        let base_c = Vec3::new(cx, y_base, z_peak + 0.55);
+        let base_r = Vec3::new(cx + 14.0, y_base, z_base);
+
+        let mid_l = Vec3::new(cx - 6.8, y_mid, z_base + 0.12);
+        let mid_c = Vec3::new(cx, y_mid, z_peak + 0.42);
+        let mid_r = Vec3::new(cx + 6.8, y_mid, z_base + 0.12);
+
+        let snow_l = Vec3::new(cx - 3.65, y_snow, z_peak + 0.05);
+        let snow_c_hi = Vec3::new(cx - 0.85, y_snow + 0.25, z_peak + 0.30);
+        let snow_c_mid = Vec3::new(cx, y_snow - 0.55, z_peak + 0.36);
+        let snow_c_lo = Vec3::new(cx + 0.95, y_snow + 0.18, z_peak + 0.30);
+        let snow_r = Vec3::new(cx + 3.65, y_snow, z_peak + 0.05);
+
+        let crater_l = Vec3::new(cx - 1.15, y_top, z_peak);
+        let crater_r = Vec3::new(cx + 1.15, y_top, z_peak);
+        let crater_c = Vec3::new(cx, y_top - 0.16, z_peak + 0.14);
+
+        let body_mat = [0.10, 0.52, 0.0, 0.0];
+        let snow_mat = [0.22, 0.36, 0.0, 0.0];
+
+        // Lower volcanic skirt (continuous across center ridge, zero gap).
+        op.quad(base_l, base_c, mid_c, mid_l, mtn_mid_c, body_mat);
+        op.quad(base_c, base_r, mid_r, mid_c, mtn_far_c, body_mat);
+
+        // Middle shoulder meeting snow edge seamlessly.
+        op.quad(mid_l, mid_c, snow_c_mid, snow_l, mtn_mid_c, body_mat);
+        op.quad(mid_c, mid_r, snow_r, snow_c_mid, mtn_far_c, body_mat);
+        op.tri(snow_l, snow_c_mid, snow_c_hi, mtn_mid_c, body_mat);
+        op.tri(snow_c_mid, snow_r, snow_c_lo, mtn_far_c, body_mat);
+
+        // Flush scalloped snow cap right onto the crater rim.
+        op.tri(snow_l, snow_c_hi, crater_l, snow_c, snow_mat);
+        op.tri(snow_c_hi, snow_c_mid, crater_c, snow_c, snow_mat);
+        op.tri(snow_c_hi, crater_c, crater_l, snow_c, snow_mat);
+        op.tri(snow_c_mid, snow_c_lo, crater_c, snow_shade_c, snow_mat);
+        op.tri(snow_c_lo, crater_r, crater_c, snow_shade_c, snow_mat);
+        op.tri(snow_c_lo, snow_r, crater_r, snow_shade_c, snow_mat);
     }
 
     // Layered rolling misty mountain range (z = -14..-11.6).
@@ -567,6 +607,7 @@ fn build_layer2_midground(
     let wall_c = op.col(pal.pagoda_wall, 1.0);
     let roof_c = op.col(pal.pagoda_roof, 1.0);
     let torii_c = op.col(pal.torii_shadow, 1.0);
+    let stone_c = op.col(pal.stone, 1.0);
     let window_c = op.col(pal.light, 1.0);
 
     // Cedar hills & terraced slopes (z = -7.8..-5.8).
@@ -604,37 +645,45 @@ fn build_layer2_midground(
         let bx = idx as f32 * arch_span - para_arch;
         let z = -6.2 - (idx.abs() % 2) as f32 * 0.9;
         if idx % 2 == 0 {
+            // Stone terrace foundation grounded down past pond level (never floating!).
+            let y = 1.1;
+            op.box_3d(
+                Vec3::new(bx - 1.18, -0.35, z - 1.05),
+                Vec3::new(bx + 1.18, y + 0.02, z + 1.05),
+                stone_c,
+                [0.0, 0.30, 0.0, 0.0],
+            );
             // 3-tier Japanese pagoda with upturned overhanging eaves & sōrin spire.
             let tiers = 3;
-            let mut y = 1.1;
+            let mut cur_y = y;
             for t in 0..tiers {
                 let s = 1.0 - t as f32 * 0.22;
                 let w = 0.72 * s;
                 let h = 0.92 * s;
                 op.box_3d(
-                    Vec3::new(bx - w, y, z - w),
-                    Vec3::new(bx + w, y + h, z + w),
+                    Vec3::new(bx - w, cur_y, z - w),
+                    Vec3::new(bx + w, cur_y + h, z + w),
                     wall_c,
                     [0.0, 0.28, 0.0, 0.0],
                 );
                 // Soft lit shoji window at dusk/night.
                 if pal.night_factor > 0.10 {
                     op.box_3d(
-                        Vec3::new(bx - w * 0.42, y + h * 0.25, z + w + 0.01),
-                        Vec3::new(bx + w * 0.42, y + h * 0.72, z + w + 0.04),
+                        Vec3::new(bx - w * 0.42, cur_y + h * 0.25, z + w + 0.01),
+                        Vec3::new(bx + w * 0.42, cur_y + h * 0.72, z + w + 0.04),
                         window_c,
                         [0.85 * pal.night_factor, 0.20, 0.0, 0.0],
                     );
                 }
                 // Red railing accent on lower tier.
                 op.box_3d(
-                    Vec3::new(bx - w * 1.18, y, z - w * 1.18),
-                    Vec3::new(bx + w * 1.18, y + 0.14, z + w * 1.18),
+                    Vec3::new(bx - w * 1.18, cur_y, z - w * 1.18),
+                    Vec3::new(bx + w * 1.18, cur_y + 0.14, z + w * 1.18),
                     torii_c,
                     [0.0, 0.28, 0.0, 0.0],
                 );
                 op.pagoda_roof(
-                    Vec3::new(bx, y + h - 0.06, z),
+                    Vec3::new(bx, cur_y + h - 0.06, z),
                     w * 0.85,
                     w * 0.85,
                     w * 1.72,
@@ -643,12 +692,12 @@ fn build_layer2_midground(
                     roof_c,
                     [0.0, 0.28, 0.0, 0.0],
                 );
-                y += h + 0.24 * s;
+                cur_y += h + 0.24 * s;
             }
             // Roof spire (sōrin).
             op.prism_segment(
-                Vec3::new(bx, y, z),
-                Vec3::new(bx, y + 1.05, z),
+                Vec3::new(bx, cur_y, z),
+                Vec3::new(bx, cur_y + 1.05, z),
                 0.08,
                 0.02,
                 6,
@@ -656,8 +705,14 @@ fn build_layer2_midground(
                 [0.0, 0.28, 0.0, 0.0],
             );
         } else {
-            // Smaller hillside shrine pavilion.
+            // Smaller hillside shrine pavilion with stone foundation grounded to water.
             let y = 0.9;
+            op.box_3d(
+                Vec3::new(bx - 1.42, -0.35, z - 0.96),
+                Vec3::new(bx + 1.42, y + 0.04, z + 0.96),
+                stone_c,
+                [0.0, 0.30, 0.0, 0.0],
+            );
             op.box_3d(
                 Vec3::new(bx - 1.15, y, z - 0.8),
                 Vec3::new(bx + 1.15, y + 0.95, z + 0.8),
@@ -721,10 +776,11 @@ fn build_layer4_water(
     let deep_c = op.col(pal.water_deep, 1.0);
 
     // 3D pond plane with gentle shallow-to-deep depth gradient (`is_water = 1.0`).
+    // Extended generously forward in +Z so mobile portrait views never show a bottom cutoff.
     let n = Vec3::Y.to_array();
     let mat = [0.05, 0.42, 1.0, 0.0];
-    let p0 = Vec3::new(vis_min_x, WATER_Y, 4.0);
-    let p1 = Vec3::new(vis_max_x, WATER_Y, 4.0);
+    let p0 = Vec3::new(vis_min_x, WATER_Y, 22.0);
+    let p1 = Vec3::new(vis_max_x, WATER_Y, 22.0);
     let p2 = Vec3::new(vis_max_x, WATER_Y, -16.2);
     let p3 = Vec3::new(vis_min_x, WATER_Y, -16.2);
 
@@ -962,40 +1018,49 @@ fn build_layer3_gameplay(
             }
 
             if gap_top < CEILING_Y {
-                // Upper pillars continuing to ceiling.
+                // Upper frame: twin vermilion pillars rising cleanly to an overhanging top kasagi crown,
+                // with a slim nuki tie beam & dark accent marking the exact upper hitbox edge at `gap_top`.
+                let beam_top_y = (CEILING_Y + 0.35).max(gap_top + 1.05);
                 for z in [z_back, z_front] {
                     op.box_3d(
-                        Vec3::new(gate.x - hw * 0.86, gap_top, z - 0.18),
-                        Vec3::new(gate.x + hw * 0.86, CEILING_Y + 0.8, z + 0.18),
+                        Vec3::new(gate.x - hw * 0.86, gap_top + 0.16, z - 0.18),
+                        Vec3::new(gate.x + hw * 0.86, beam_top_y, z + 0.18),
                         torii_c,
                         [0.0, 0.12, 0.0, 0.0],
                     );
                 }
-                // Lower tie beam (*nuki*) right at exact top hitbox edge.
+                // Lower edge marker beam right at exact `gap_top` hitbox edge.
                 op.box_3d(
-                    Vec3::new(gate.x - hw - 0.28, gap_top, z_back - 0.38),
-                    Vec3::new(gate.x + hw + 0.28, gap_top + 0.20, z_front + 0.38),
+                    Vec3::new(gate.x - hw - 0.24, gap_top, z_back - 0.34),
+                    Vec3::new(gate.x + hw + 0.24, gap_top + 0.22, z_front + 0.34),
                     torii_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
-                // Central tablet (*gakuzuka*) between nuki & kasagi.
                 op.box_3d(
-                    Vec3::new(gate.x - 0.20, gap_top + 0.20, -0.22),
-                    Vec3::new(gate.x + 0.20, gap_top + 0.56, 0.22),
+                    Vec3::new(gate.x - hw - 0.26, gap_top, z_back - 0.36),
+                    Vec3::new(gate.x + hw + 0.26, gap_top + 0.07, z_front + 0.36),
                     cap_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
-                // Signature thick overhanging *kasagi* crossbeam.
+                // Small central plaque (*gakuzuka*) nestled inside the upper frame.
+                if beam_top_y - gap_top > 0.72 {
+                    op.box_3d(
+                        Vec3::new(gate.x - 0.14, gap_top + 0.22, -0.20),
+                        Vec3::new(gate.x + 0.14, gap_top + 0.68, 0.20),
+                        cap_c,
+                        [0.0, 0.12, 0.0, 0.0],
+                    );
+                }
+                // Right-side-up signature overhanging *kasagi* & dark *shimaki* cap crowning the top.
                 op.box_3d(
-                    Vec3::new(gate.x - hw - 0.42, gap_top + 0.50, z_back - 0.62),
-                    Vec3::new(gate.x + hw + 0.42, gap_top + 0.78, z_front + 0.62),
+                    Vec3::new(gate.x - hw - 0.42, beam_top_y - 0.22, z_back - 0.62),
+                    Vec3::new(gate.x + hw + 0.42, beam_top_y + 0.06, z_front + 0.62),
                     torii_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
-                // Dark sumi *shimaki* top cap with slightly wider overhang.
                 op.box_3d(
-                    Vec3::new(gate.x - hw - 0.48, gap_top + 0.74, z_back - 0.72),
-                    Vec3::new(gate.x + hw + 0.48, gap_top + 0.90, z_front + 0.72),
+                    Vec3::new(gate.x - hw - 0.48, beam_top_y + 0.02, z_back - 0.72),
+                    Vec3::new(gate.x + hw + 0.48, beam_top_y + 0.18, z_front + 0.72),
                     cap_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
@@ -1148,15 +1213,39 @@ fn build_layer3_gameplay(
             }
             let a = (0.14 + mist.intensity * 0.16).clamp(0.10, 0.34);
             let low = tr.col(pal.mist, a);
-            let high = tr.col(pal.mist, a * 0.24);
-            tr.quad_grad_y(
+            let high = tr.col(pal.mist, a * 0.18);
+            let zero = tr.col(pal.mist, 0.0);
+            let fade_w = (mist.width * 0.28).clamp(0.5, 1.8);
+            let xm0 = (x0 + fade_w).min((x0 + x1) * 0.5);
+            let xm1 = (x1 - fade_w).max((x0 + x1) * 0.5);
+            let top_y = CEILING_Y + 0.8;
+            let mat = [0.7, 0.1, 0.0, 0.0];
+
+            // Soft horizontal fade-in, solid atmospheric center, soft fade-out (no hard vertical seam).
+            tr.quad_grad_4(
                 Vec3::new(x0, WATER_Y, -1.1),
-                Vec3::new(x1, WATER_Y, -1.1),
-                Vec3::new(x1, CEILING_Y + 0.6, -1.1),
-                Vec3::new(x0, CEILING_Y + 0.6, -1.1),
+                Vec3::new(xm0, WATER_Y, -1.1),
+                Vec3::new(xm0, top_y, -1.1),
+                Vec3::new(x0, top_y, -1.1),
+                [zero, low, high, zero],
+                mat,
+            );
+            tr.quad_grad_y(
+                Vec3::new(xm0, WATER_Y, -1.1),
+                Vec3::new(xm1, WATER_Y, -1.1),
+                Vec3::new(xm1, top_y, -1.1),
+                Vec3::new(xm0, top_y, -1.1),
                 low,
                 high,
-                [0.7, 0.1, 0.0, 0.0],
+                mat,
+            );
+            tr.quad_grad_4(
+                Vec3::new(xm1, WATER_Y, -1.1),
+                Vec3::new(x1, WATER_Y, -1.1),
+                Vec3::new(x1, top_y, -1.1),
+                Vec3::new(xm1, top_y, -1.1),
+                [low, zero, zero, high],
+                mat,
             );
 
             // Slanted fine rain streaks inside mist zone.
@@ -1250,8 +1339,8 @@ fn build_origami_crane(
     // Subtle crisp material so paper facets catch directional sunlight sharply.
     let paper_mat = [0.16, 0.0, 0.0, wet];
 
-    let hw = CRANE_VISUAL_HALF_W * 1.18;
-    let hh = CRANE_VISUAL_HALF_H * 1.12;
+    let hw = CRANE_VISUAL_HALF_W * 1.58;
+    let hh = CRANE_VISUAL_HALF_H * 1.50;
     let (sp, cp) = crane.pitch.sin_cos();
 
     // Local crane coords: +X nose/forward, +Y up, +Z toward viewer (left wing near, right wing far).
@@ -1263,19 +1352,19 @@ fn build_origami_crane(
         )
     };
 
-    // Wing articulation: dynamic flap + tuck on dive + flutter on stall.
+    // Wing articulation: dynamic flap + slight upward dihedral for crisp readability + dive tuck + stall flutter.
     let dive_tuck = if crane.diving { 0.34 } else { 1.0 };
     let flutter = if crane.stalling {
         (time_s * 28.0).sin() * 0.36
     } else {
         0.0
     };
-    let raw_flap = crane.wing_angle * dive_tuck + flutter;
-    let wing_span = if crane.diving { 0.56 } else { 0.94 };
-    let sweep_back = if crane.diving { -hw * 0.72 } else { -hw * 0.28 };
+    let raw_flap = (crane.wing_angle + 0.28) * dive_tuck + flutter;
+    let wing_span = if crane.diving { 0.68 } else { 1.24 };
+    let sweep_back = if crane.diving { -hw * 0.65 } else { -hw * 0.26 };
 
-    let wing_lift = raw_flap.sin() * wing_span * 0.78;
-    let wing_z = raw_flap.cos().abs().max(0.32) * wing_span * 0.85;
+    let wing_lift = raw_flap.sin() * wing_span * 0.88 + if crane.diving { 0.05 } else { 0.18 };
+    let wing_z = raw_flap.cos().abs().max(0.38) * wing_span * 0.90;
 
     // Core folded diamond body vertices.
     let nose_base = xform(Vec3::new(hw * 0.58, hh * 0.08, 0.0));
@@ -1404,27 +1493,27 @@ fn build_layer5_foreground(
 ) {
     let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
 
-    // Soft translucent pine boughs framing edges without obstructing play corridor.
-    let pine_c = tr.col(pal.pine_fg, 0.42);
-    let bough_span = 19.0;
+    // Soft translucent pine reeds framing the lower pond edge (kept far from top HUD controls).
+    let pine_c = tr.col(pal.pine_fg, 0.34);
+    let bough_span = 22.0;
     let b_start = ((vis_min_x) / bough_span).floor() as i32 - 1;
     let b_end = ((vis_max_x) / bough_span).ceil() as i32 + 1;
     for idx in b_start..=b_end {
-        let bx = idx as f32 * bough_span;
+        let bx = idx as f32 * bough_span + 6.0;
         let sway = (time_s * 1.1 + idx as f32 * 0.9).sin() * 0.14;
-        // High corner pine tuft (z = +2.9).
-        let root = Vec3::new(bx, 10.65, 2.9);
+        // Graceful low foreground pine cluster brushing the bottom border (z = +3.1).
+        let root = Vec3::new(bx, -0.45, 3.1);
         tr.tri(
-            root.add(Vec3::new(-1.3, 0.35, 0.0)),
-            root.add(Vec3::new(1.3, 0.35, 0.0)),
-            root.add(Vec3::new(sway, -1.25, 0.08)),
+            root.add(Vec3::new(-1.35, -0.20, 0.0)),
+            root.add(Vec3::new(1.35, -0.20, 0.0)),
+            root.add(Vec3::new(sway, 1.05, 0.08)),
             pine_c,
             [0.05, 0.0, 0.0, 0.0],
         );
         tr.tri(
-            root.add(Vec3::new(-0.9, 0.15, 0.12)),
-            root.add(Vec3::new(0.9, 0.15, 0.12)),
-            root.add(Vec3::new(-0.4 + sway, -1.05, 0.22)),
+            root.add(Vec3::new(-0.85, -0.15, 0.12)),
+            root.add(Vec3::new(0.95, -0.15, 0.12)),
+            root.add(Vec3::new(0.45 + sway, 0.88, 0.20)),
             pine_c,
             [0.05, 0.0, 0.0, 0.0],
         );
@@ -1516,6 +1605,29 @@ mod tests {
                 .all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
             assert!(v.material.iter().all(|c| c.is_finite()));
         }
+    }
+
+    #[test]
+    fn water_extends_for_portrait_and_midground_architecture_is_grounded() {
+        let sim = Simulation::new(42, GameMode::Classic);
+        let snap = sim.snapshot();
+        let mut fx = VisualEffects::new(false);
+        fx.reset(&snap);
+        let rig = fx.camera_rig(390, 844);
+
+        let mut mesh = SceneMesh::default();
+        build_diorama_mesh(&snap, &fx, &rig, true, &mut mesh);
+
+        let max_water_z = mesh
+            .opaque
+            .iter()
+            .filter(|v| v.material[2] > 0.5)
+            .map(|v| v.pos[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_water_z >= 20.0,
+            "pond water must extend past z=20 for portrait framing, got {max_water_z}"
+        );
     }
 
     #[test]

@@ -64,14 +64,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var rgb = in.color.rgb * lit;
 
-    // Subtle animated water shimmer on pond surface (no harsh specular glare).
+    // Calm horizontal ukiyo-e water shimmer streaks (high Z freq, very gentle X drift).
     if (is_water > 0.5) {
-        let wave_a = sin(in.world_pos.x * 1.15 + time_s * 1.25 + in.world_pos.z * 0.65);
-        let wave_b = sin(in.world_pos.x * 2.10 - time_s * 0.85 - in.world_pos.z * 1.40);
-        let shimmer = (wave_a * 0.5 + wave_b * 0.5) * 0.5 + 0.5;
-        let streak = smoothstep(0.62, 0.96, shimmer);
+        let wave_a = sin(in.world_pos.z * 4.2 + sin(in.world_pos.x * 0.45 + time_s * 0.9) * 1.1 - time_s * 0.55);
+        let wave_b = sin(in.world_pos.z * 7.5 - in.world_pos.x * 0.28 + time_s * 0.72);
+        let shimmer = (wave_a * 0.65 + wave_b * 0.35) * 0.5 + 0.5;
+        let streak = smoothstep(0.76, 0.97, shimmer);
         let tint = mix(scene.fog_color_unused.rgb, scene.sun_color_wet.rgb, 0.45);
-        rgb = mix(rgb, tint, streak * mix(0.18, 0.11, night_factor));
+        rgb = mix(rgb, tint, streak * mix(0.20, 0.11, night_factor));
     }
 
     // Soft emissive override (sky gradient, lanterns, fireflies, sun glow).

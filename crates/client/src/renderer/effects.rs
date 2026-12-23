@@ -350,15 +350,15 @@ impl VisualEffects {
         let corridor_half_h = 5.75;
         let base_z = corridor_half_h / half_tan;
         let portrait_pullback = if is_portrait {
-            ((0.85 - aspect) * 14.5).clamp(2.2, 7.5)
+            ((0.88 - aspect) * 19.5).clamp(4.0, 9.8)
         } else {
             0.0
         };
         let eye_z = base_z + portrait_pullback + self.cam_zoom;
         let visible_half_w = eye_z * half_tan * aspect;
 
-        // Position crane around ~28–32% from the left edge (~24–28% on portrait for extra lookahead).
-        let anchor_ratio = if is_portrait { 0.25 } else { 0.30 };
+        // Position crane around ~28–32% from the left edge (~24% on portrait for extra lookahead).
+        let anchor_ratio = if is_portrait { 0.24 } else { 0.30 };
         let look_offset_x = visible_half_w * (1.0 - 2.0 * anchor_ratio);
         let anchor_x = self.cam_lag_x + look_offset_x;
 
@@ -372,13 +372,13 @@ impl VisualEffects {
             (0.0, 0.0)
         };
 
-        // Subtle 3/4 side offset reveals torii crossbeam depth, pagoda eaves, and wing thickness.
+        // Subtle 3/4 view offset tilted slightly upward to reveal crane wings, torii depth, and water.
         let eye = Vec3::new(
             anchor_x - 0.85 + shake_x,
-            self.cam_lag_y + 0.55 + shake_y,
+            self.cam_lag_y + 1.15 + shake_y,
             eye_z,
         );
-        let target = Vec3::new(anchor_x + 0.45, self.cam_lag_y - 0.08, -0.5);
+        let target = Vec3::new(anchor_x + 0.45, self.cam_lag_y - 0.12, -0.5);
 
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
         let proj = Mat4::perspective_rh(fov_y_rad, aspect, 0.5, 90.0);
