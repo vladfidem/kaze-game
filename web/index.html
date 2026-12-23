@@ -22,6 +22,75 @@
     <link data-trunk rel="css" href="styles.css" />
   </head>
   <body>
-    <canvas id="kaze-canvas" aria-label="KAZE"></canvas>
+    <canvas id="kaze-canvas" tabindex="0" aria-label="KAZE"></canvas>
+
+    <div
+      id="kaze-hud"
+      data-tick="0"
+      data-score="0"
+      data-mode="classic"
+      data-locale="en"
+      data-active="true"
+      data-crane-y="5.200"
+      data-crane-vx="5.200"
+      data-wetness="0.000"
+      data-diving="false"
+      data-paused="false"
+      data-phase="day"
+    >
+      <div class="hud-top">
+        <div class="hud-left">
+          <div class="hud-score-row">
+            <span id="hud-score" class="hud-score">0</span>
+            <span id="hud-mode-tag" class="hud-mode-tag">Classic</span>
+          </div>
+          <div id="hud-streak-wrap" class="hud-streak" hidden>
+            <span id="hud-streak-label">Streak</span>
+            <span id="hud-streak-val" class="hud-num">0</span>
+          </div>
+          <div class="hud-wetness">
+            <span id="hud-wetness-label" class="hud-wetness-label">Wetness</span>
+            <div class="hud-wetness-track">
+              <div id="hud-wetness-fill" class="hud-wetness-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="hud-right">
+          <button id="btn-mode" class="hud-btn" type="button">Zen</button>
+          <button id="btn-lang" class="hud-btn" type="button">UA</button>
+          <button id="btn-pause" class="hud-btn" type="button">Pause</button>
+        </div>
+      </div>
+
+      <div id="hud-pause-overlay" class="hud-overlay" hidden>
+        <div class="ema-plaque">
+          <h2 id="hud-pause-title" class="plaque-title">Paused</h2>
+          <div class="plaque-actions">
+            <button id="btn-resume" class="hud-btn hud-btn-primary" type="button">Resume</button>
+            <button id="btn-pause-restart" class="hud-btn" type="button">Fly again</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="hud-crash-overlay" class="hud-overlay" hidden>
+        <div class="ema-plaque">
+          <h2 id="hud-crash-title" class="plaque-title">Flight ended</h2>
+          <div class="plaque-stats">
+            <div class="plaque-stat">
+              <span id="hud-crash-gates-label" class="stat-label">Gates</span>
+              <span id="hud-crash-gates-val" class="stat-val hud-num">0</span>
+            </div>
+            <div class="plaque-stat">
+              <span id="hud-crash-streak-label" class="stat-label">Best streak</span>
+              <span id="hud-crash-streak-val" class="stat-val hud-num">0</span>
+            </div>
+          </div>
+          <div class="plaque-actions">
+            <button id="btn-crash-restart" class="hud-btn hud-btn-primary" type="button">Fly again</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </body>
 </html>

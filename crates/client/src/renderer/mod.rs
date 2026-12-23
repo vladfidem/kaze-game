@@ -1,28 +1,30 @@
+pub mod scene;
+
 use std::sync::Arc;
 
-use kaze_core::{GameMode, InputState, Simulation};
+use kaze_core::{GameMode, Simulation, WorldSnapshot};
 use winit::application::ApplicationHandler;
 #[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::i18n::Locale;
+use crate::input::{FixedStepper, InputController};
+use crate::ui::{HudHandle, UiCommand};
+use scene::{build_scene_vertices, clear_color_for_phase, Vertex};
+
+pub use scene::srgb_to_linear;
 
 pub const WASHI_CREAM_SRGB: [u8; 3] = [0xF4, 0xED, 0xE1];
+const INITIAL_VERTEX_CAPACITY: usize = 4096;
+const DEFAULT_SEED: u64 = 42;
 
 #[cfg(target_arch = "wasm32")]
 const CANVAS_ID: &str = "kaze-canvas";
-
-pub fn srgb_to_linear(channel: f64) -> f64 {
-    let c = channel.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
 
 pub fn washi_clear_color(format: wgpu::TextureFormat) -> wgpu::Color {
     let [r, g, b] = WASHI_CREAM_SRGB.map(|v| f64::from(v) / 255.0);
@@ -43,7 +45,10 @@ struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    clear_color: wgpu::Color,
+    pipeline: wgpu::RenderPipeline,
+    vertex_buffer: wgpu::Buffer,
+    vertex_capacity: usize,
+    is_srgb: bool,
     configured: bool,
 }
 
@@ -82,6 +87,16 @@ fn initial_surface_size(window: &Window) -> (u32, u32) {
 
     let size = window.inner_size();
     (size.width, size.height)
+}
+
+fn create_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    let byte_size = (capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress;
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kaze-greybox-vertices"),
+        size: byte_size.max(std::mem::size_of::<Vertex>() as wgpu::BufferAddress),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 impl Renderer {
@@ -159,10 +174,56 @@ impl Renderer {
             surface.configure(&device, &config);
         }
 
-        let clear_color = washi_clear_color(format);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kaze-greybox-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("greybox.wgsl").into()),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kaze-greybox-layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kaze-greybox-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Vertex::LAYOUT],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let vertex_buffer = create_vertex_buffer(&device, INITIAL_VERTEX_CAPACITY);
+        let is_srgb = format.is_srgb();
+
         log::info!(
-            "wgpu surface ready: {format:?} (srgb={}), {width}x{height}, configured={configured}",
-            format.is_srgb()
+            "wgpu surface ready: {format:?} (srgb={is_srgb}), {width}x{height}, configured={configured}"
         );
 
         Ok(Self {
@@ -170,7 +231,10 @@ impl Renderer {
             device,
             queue,
             config,
-            clear_color,
+            pipeline,
+            vertex_buffer,
+            vertex_capacity: INITIAL_VERTEX_CAPACITY,
+            is_srgb,
             configured,
         })
     }
@@ -256,9 +320,33 @@ impl Renderer {
         }
     }
 
-    fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
+    fn ensure_vertex_capacity(&mut self, needed: usize) {
+        if needed <= self.vertex_capacity {
+            return;
+        }
+        let mut next = self.vertex_capacity.max(INITIAL_VERTEX_CAPACITY);
+        while next < needed {
+            next = next.saturating_mul(2);
+        }
+        self.vertex_buffer = create_vertex_buffer(&self.device, next);
+        self.vertex_capacity = next;
+    }
+
+    fn render(&mut self, snapshot: &WorldSnapshot) -> Result<(), wgpu::SurfaceError> {
         if !self.configured {
             return Ok(());
+        }
+
+        let vertices = build_scene_vertices(
+            snapshot,
+            self.config.width,
+            self.config.height,
+            self.is_srgb,
+        );
+        if !vertices.is_empty() {
+            self.ensure_vertex_capacity(vertices.len());
+            self.queue
+                .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
         }
 
         let output = self.surface.get_current_texture()?;
@@ -269,17 +357,18 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kaze-clear-encoder"),
+                label: Some("kaze-greybox-encoder"),
             });
 
+        let clear_color = clear_color_for_phase(snapshot.day_phase, self.is_srgb);
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("kaze-clear-pass"),
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kaze-greybox-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.clear_color),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -287,11 +376,46 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+
+            if !vertices.is_empty() {
+                let bytes = (vertices.len() * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress;
+                pass.set_pipeline(&self.pipeline);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(0..bytes));
+                pass.draw(0..vertices.len() as u32, 0..1);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
         Ok(())
+    }
+}
+
+struct MonotonicClock {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl MonotonicClock {
+    fn new() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    fn now_ms(&self) -> f64 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            web_sys::window()
+                .and_then(|w| w.performance())
+                .map(|p| p.now())
+                .unwrap_or(0.0)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_secs_f64() * 1000.0
+        }
     }
 }
 
@@ -303,9 +427,16 @@ struct App {
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    hud: Option<HudHandle>,
     initializing: bool,
     sim: Simulation,
+    mode: GameMode,
+    seed: u64,
     locale: Locale,
+    paused: bool,
+    input: InputController,
+    stepper: FixedStepper,
+    clock: MonotonicClock,
 }
 
 impl App {
@@ -315,13 +446,89 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         let locale = Locale::En;
 
+        let mode = GameMode::Classic;
+        let seed = DEFAULT_SEED;
         Self {
             proxy,
             window: None,
             renderer: None,
+            hud: None,
             initializing: false,
-            sim: Simulation::new(0, GameMode::Classic),
+            sim: Simulation::new(seed, mode),
+            mode,
+            seed,
             locale,
+            paused: false,
+            input: InputController::new(),
+            stepper: FixedStepper::new(),
+            clock: MonotonicClock::new(),
+        }
+    }
+
+    fn restart(&mut self, mode: GameMode) {
+        self.mode = mode;
+        self.seed = self.seed.wrapping_add(1);
+        self.sim.reset(self.seed, self.mode);
+        self.paused = false;
+        self.input.reset();
+        self.stepper.reset();
+    }
+
+    fn toggle_mode(&mut self) {
+        let next = match self.mode {
+            GameMode::Classic => GameMode::Zen,
+            GameMode::Zen => GameMode::Classic,
+        };
+        self.restart(next);
+    }
+
+    fn toggle_pause(&mut self) {
+        if !self.sim.snapshot().active {
+            return;
+        }
+        self.paused = !self.paused;
+        self.input.reset();
+        self.stepper.reset();
+    }
+
+    fn toggle_locale(&mut self) {
+        self.locale = self.locale.toggle();
+        if let Some(hud) = &self.hud {
+            hud.persist_locale(self.locale);
+        }
+    }
+
+    fn drain_ui_commands(&mut self) {
+        let commands = self
+            .hud
+            .as_ref()
+            .map(HudHandle::drain_commands)
+            .unwrap_or_default();
+        let now_ms = self.clock.now_ms();
+        for cmd in commands {
+            match cmd {
+                UiCommand::ToggleMode => self.toggle_mode(),
+                UiCommand::ToggleLocale => self.toggle_locale(),
+                UiCommand::TogglePause => self.toggle_pause(),
+                UiCommand::Restart => self.restart(self.mode),
+                UiCommand::RestartIfInactive => {
+                    if !self.sim.snapshot().active {
+                        self.restart(self.mode);
+                    }
+                }
+                UiCommand::FlapPress => {
+                    if !self.sim.snapshot().active {
+                        self.restart(self.mode);
+                    } else if !self.paused {
+                        self.input.press(now_ms);
+                    }
+                }
+                UiCommand::FlapRelease => self.input.release(),
+                UiCommand::VisibilityHidden => {
+                    self.input.reset();
+                    self.stepper.reset();
+                }
+            }
         }
     }
 
@@ -367,6 +574,7 @@ impl ApplicationHandler<AppEvent> for App {
         };
 
         self.window = Some(window.clone());
+        self.hud = HudHandle::attach();
 
         if self.initializing || self.renderer.is_some() {
             return;
@@ -398,12 +606,21 @@ impl ApplicationHandler<AppEvent> for App {
                     renderer.resize(width, height);
                     window.request_redraw();
                 }
+                self.stepper.reset();
                 self.renderer = Some(renderer);
             }
             AppEvent::RendererReady(Err(err)) => {
                 self.initializing = false;
                 log::error!("renderer initialization failed: {err}");
                 event_loop.exit();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.renderer.is_some() {
+            if let Some(window) = &self.window {
+                window.request_redraw();
             }
         }
     }
@@ -416,6 +633,10 @@ impl ApplicationHandler<AppEvent> for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.input.reset();
+                self.stepper.reset();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
@@ -424,11 +645,74 @@ impl ApplicationHandler<AppEvent> for App {
                     window.request_redraw();
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                match event.state {
+                    ElementState::Pressed if !event.repeat => match code {
+                        KeyCode::Space | KeyCode::ArrowUp | KeyCode::KeyW => {
+                            if !self.sim.snapshot().active && code == KeyCode::Space {
+                                self.restart(self.mode);
+                            } else if !self.paused {
+                                self.input.press(self.clock.now_ms());
+                            }
+                        }
+                        KeyCode::KeyP | KeyCode::Escape => self.toggle_pause(),
+                        KeyCode::KeyR => self.restart(self.mode),
+                        KeyCode::Enter => {
+                            if !self.sim.snapshot().active {
+                                self.restart(self.mode);
+                            }
+                        }
+                        KeyCode::KeyM => self.toggle_mode(),
+                        _ => {}
+                    },
+                    ElementState::Released => {
+                        if matches!(code, KeyCode::Space | KeyCode::ArrowUp | KeyCode::KeyW) {
+                            self.input.release();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => {
+                    if !self.paused && self.sim.snapshot().active {
+                        self.input.press(self.clock.now_ms());
+                    }
+                }
+                ElementState::Released => self.input.release(),
+            },
+            WindowEvent::Touch(touch) => match touch.phase {
+                TouchPhase::Started => {
+                    if !self.paused && self.sim.snapshot().active {
+                        self.input.press(self.clock.now_ms());
+                    }
+                }
+                TouchPhase::Ended | TouchPhase::Cancelled => self.input.release(),
+                TouchPhase::Moved => {}
+            },
             WindowEvent::RedrawRequested => {
-                let _ = self.sim.step(InputState::default());
+                self.drain_ui_commands();
 
+                let now_ms = self.clock.now_ms();
+                let ticks = self.stepper.tick_at(now_ms / 1000.0);
+                if !self.paused {
+                    for _ in 0..ticks {
+                        let input = self.input.next_input(now_ms);
+                        let _ = self.sim.step(input);
+                    }
+                }
+
+                let snapshot = self.sim.snapshot();
                 if let Some(renderer) = &mut self.renderer {
-                    match renderer.render() {
+                    match renderer.render(&snapshot) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(window) = &self.window {
@@ -451,6 +735,10 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                     }
                 }
+
+                if let Some(hud) = &self.hud {
+                    hud.sync(&snapshot, self.locale, self.paused);
+                }
             }
             _ => {}
         }
@@ -461,6 +749,7 @@ pub fn run() -> Result<(), String> {
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .map_err(|err| format!("failed to build event loop: {err}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let app = App::new(proxy);
 
