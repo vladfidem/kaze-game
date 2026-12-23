@@ -12,6 +12,8 @@ pub(crate) struct CraneState {
     pub pitch: f32,
     pub wing_angle: f32,
     pub wing_phase: f32,
+    pub flap_boost_ticks: u8,
+    pub flap_boost_per_tick: f32,
     pub diving: bool,
     pub stalling: bool,
     pub skimming: bool,
@@ -27,6 +29,8 @@ impl CraneState {
             pitch: 0.0,
             wing_angle: 0.0,
             wing_phase: 0.0,
+            flap_boost_ticks: 0,
+            flap_boost_per_tick: 0.0,
             diving: false,
             stalling: false,
             skimming: false,
@@ -105,6 +109,8 @@ pub(crate) fn step_crane(
     // Dive transitions.
     if input.pressed && !crane.diving {
         crane.diving = true;
+        crane.flap_boost_ticks = 0;
+        crane.flap_boost_per_tick = 0.0;
         events.push(SimEvent::DiveStart);
     } else if !input.pressed && crane.diving {
         crane.diving = false;
@@ -120,10 +126,20 @@ pub(crate) fn step_crane(
 
     if input.flap_triggered {
         let lift = config.flap_impulse / wetness_mass;
-        crane.vy = (crane.vy.max(0.0) * 0.25 + lift).clamp(config.min_vy, config.max_vy);
+        let immediate = lift * 0.55;
+        let remaining = lift - immediate;
+        crane.vy = (crane.vy.max(0.0) * 0.25 + immediate).clamp(config.min_vy, config.max_vy);
+        crane.flap_boost_ticks = 5;
+        crane.flap_boost_per_tick = remaining / 5.0;
         crane.vx = (crane.vx + 0.15).clamp(config.min_vx, config.max_vx);
         crane.wing_phase = 0.0;
         events.push(SimEvent::Flap);
+    } else if crane.flap_boost_ticks > 0 {
+        crane.vy = (crane.vy + crane.flap_boost_per_tick).clamp(config.min_vy, config.max_vy);
+        crane.flap_boost_ticks -= 1;
+        if crane.flap_boost_ticks == 0 {
+            crane.flap_boost_per_tick = 0.0;
+        }
     }
 
     let (mut ay, mut ax) = if crane.diving {
@@ -198,20 +214,23 @@ pub(crate) fn step_crane(
         }
     }
 
-    crane.pitch = if crane.diving {
+    let target_pitch = if crane.diving {
         -0.78
     } else {
         (crane.vy / config.max_vy).clamp(-1.0, 1.0) * 0.65
     };
-    if crane.diving {
-        crane.wing_angle = -0.85;
+    crane.pitch += (target_pitch - crane.pitch) * (dt * 11.0).min(1.0);
+
+    let target_wing = if crane.diving {
+        -0.85
     } else if crane.stalling {
         crane.wing_phase = (crane.wing_phase + dt * 26.0) % std::f32::consts::TAU;
-        crane.wing_angle = crane.wing_phase.sin() * 0.45;
+        crane.wing_phase.sin() * 0.45
     } else {
         crane.wing_phase = (crane.wing_phase + dt * 11.0).min(std::f32::consts::TAU);
-        crane.wing_angle = crane.wing_phase.sin() * 0.6;
-    }
+        crane.wing_phase.sin() * 0.6
+    };
+    crane.wing_angle += (target_wing - crane.wing_angle) * (dt * 15.0).min(1.0);
 
     steep_water_hit
 }
@@ -232,12 +251,16 @@ pub(crate) fn apply_solid_hit(
         GameMode::Classic => {
             *active = false;
             crane.diving = false;
+            crane.flap_boost_ticks = 0;
+            crane.flap_boost_per_tick = 0.0;
             events.push(SimEvent::Crash);
         }
         GameMode::Zen => {
             stats.current_streak = 0;
             *bounce_grace_ticks = config.zen_bounce_grace_ticks;
             crane.diving = false;
+            crane.flap_boost_ticks = 0;
+            crane.flap_boost_per_tick = 0.0;
             crane.vy = bounce_vy;
             crane.vx = (crane.vx * 0.72).clamp(config.min_vx, config.max_vx);
             if let Some(y) = safe_y {
