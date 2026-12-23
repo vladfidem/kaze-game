@@ -184,6 +184,12 @@ body {
   outline-offset: 2px;
 }
 
+.hud-btn[aria-pressed="true"] {
+  color: var(--kaze-muted);
+  border-color: var(--kaze-cedar);
+  background: rgba(250, 245, 236, 0.72);
+}
+
 .hud-btn-primary {
   background: var(--kaze-vermilion);
   border-color: #a83b24;
