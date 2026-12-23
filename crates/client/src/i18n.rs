@@ -84,6 +84,21 @@ pub struct Strings {
     pub paused_label: &'static str,
     pub crashed_title: &'static str,
     pub language_toggle: &'static str,
+    pub route_endless: &'static str,
+    pub route_daily: &'static str,
+    pub leaderboard_btn: &'static str,
+    pub stats_title: &'static str,
+    pub distance_label: &'static str,
+    pub runs_label: &'static str,
+    pub lanterns_label: &'static str,
+    pub max_speed_label: &'static str,
+    pub daily_best_label: &'static str,
+    pub edit_name: &'static str,
+    pub skip: &'static str,
+    pub close: &'static str,
+    pub your_best_marker: &'static str,
+    pub name_placeholder: &'static str,
+    pub empty_leaderboard: &'static str,
 }
 
 pub const UK: Strings = Strings {
@@ -111,6 +126,21 @@ pub const UK: Strings = Strings {
     paused_label: "На паузі",
     crashed_title: "Політ завершено",
     language_toggle: "EN",
+    route_endless: "Безмежний",
+    route_daily: "Денний",
+    leaderboard_btn: "Рейтинг",
+    stats_title: "Мій шлях",
+    distance_label: "Дистанція",
+    runs_label: "Польотів",
+    lanterns_label: "Ліхтарів",
+    max_speed_label: "Макс. швидк.",
+    daily_best_label: "Сьогодні",
+    edit_name: "Ім'я",
+    skip: "Пропустити",
+    close: "Закрити",
+    your_best_marker: "Твій рекорд",
+    name_placeholder: "Олена",
+    empty_leaderboard: "Ще немає записів — стань першим!",
 };
 
 pub const EN: Strings = Strings {
@@ -138,6 +168,21 @@ pub const EN: Strings = Strings {
     paused_label: "Paused",
     crashed_title: "Flight ended",
     language_toggle: "UA",
+    route_endless: "Endless",
+    route_daily: "Daily",
+    leaderboard_btn: "Board",
+    stats_title: "Flight log",
+    distance_label: "Distance",
+    runs_label: "Flights",
+    lanterns_label: "Lanterns",
+    max_speed_label: "Top speed",
+    daily_best_label: "Today",
+    edit_name: "Name",
+    skip: "Skip",
+    close: "Close",
+    your_best_marker: "Your best",
+    name_placeholder: "Your name",
+    empty_leaderboard: "No flights yet — be the first!",
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -171,7 +216,7 @@ pub fn detect_browser_locale() -> Locale {
 mod tests {
     use super::*;
 
-    fn all_fields(s: &Strings) -> [&'static str; 24] {
+    fn all_fields(s: &Strings) -> [&'static str; 39] {
         [
             s.title,
             s.play,
@@ -197,6 +242,21 @@ mod tests {
             s.paused_label,
             s.crashed_title,
             s.language_toggle,
+            s.route_endless,
+            s.route_daily,
+            s.leaderboard_btn,
+            s.stats_title,
+            s.distance_label,
+            s.runs_label,
+            s.lanterns_label,
+            s.max_speed_label,
+            s.daily_best_label,
+            s.edit_name,
+            s.skip,
+            s.close,
+            s.your_best_marker,
+            s.name_placeholder,
+            s.empty_leaderboard,
         ]
     }
 

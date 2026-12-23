@@ -7,6 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
     <meta name="theme-color" content="#F4EDE1" />
+    <meta name="kaze-api-url" content="" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -24,11 +25,14 @@
   <body>
     <canvas id="kaze-canvas" tabindex="0" aria-label="KAZE"></canvas>
 
+    <div id="kaze-ema-layer" class="ema-layer" aria-hidden="true"></div>
+
     <div
       id="kaze-hud"
       data-tick="0"
       data-score="0"
       data-mode="classic"
+      data-route="endless"
       data-locale="en"
       data-active="true"
       data-crane-y="5.200"
@@ -40,6 +44,10 @@
       data-muted="false"
       data-audio-unlocked="false"
       data-reduced-motion="false"
+      data-player-name=""
+      data-all-time-best="0"
+      data-daily-best="0"
+      data-ema-count="0"
     >
       <div class="hud-top">
         <div class="hud-left">
@@ -60,7 +68,9 @@
         </div>
 
         <div class="hud-right">
+          <button id="btn-route" class="hud-btn" type="button">Endless</button>
           <button id="btn-mode" class="hud-btn" type="button">Zen</button>
+          <button id="btn-leaderboard" class="hud-btn" type="button">Board</button>
           <button id="btn-lang" class="hud-btn" type="button">UA</button>
           <button id="btn-mute" class="hud-btn" type="button" aria-pressed="false">Sound on</button>
           <button id="btn-pause" class="hud-btn" type="button">Pause</button>
@@ -90,8 +100,105 @@
               <span id="hud-crash-streak-val" class="stat-val hud-num">0</span>
             </div>
           </div>
+
+          <div id="crash-name-prompt" class="name-prompt-box" hidden>
+            <label id="crash-name-label" class="name-prompt-label" for="crash-name-input">
+              How should we sign your crane?
+            </label>
+            <div class="name-input-row">
+              <input
+                id="crash-name-input"
+                class="ema-input"
+                type="text"
+                maxlength="20"
+                autocomplete="nickname"
+                placeholder="Your name"
+              />
+              <button id="btn-crash-save-name" class="hud-btn hud-btn-primary" type="button">
+                Save
+              </button>
+            </div>
+            <button id="btn-crash-skip-name" class="hud-link-btn" type="button">Skip</button>
+          </div>
+
           <div class="plaque-actions">
             <button id="btn-crash-restart" class="hud-btn hud-btn-primary" type="button">Fly again</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="hud-leaderboard-overlay" class="hud-overlay hud-overlay-scrim" hidden>
+        <div class="ema-plaque ema-plaque-wide" role="dialog" aria-modal="true" aria-labelledby="lb-title">
+          <div class="plaque-header">
+            <h2 id="lb-title" class="plaque-title plaque-title-sm">Board</h2>
+            <button id="btn-lb-close" class="hud-btn hud-btn-sm" type="button">Close</button>
+          </div>
+
+          <div class="lb-tabs" role="tablist">
+            <button id="btn-tab-daily" class="hud-btn lb-tab" type="button" role="tab" aria-selected="true">
+              Today
+            </button>
+            <button id="btn-tab-all" class="hud-btn lb-tab" type="button" role="tab" aria-selected="false">
+              All time
+            </button>
+          </div>
+
+          <p id="lb-offline-notice" class="lb-notice" hidden>
+            Leaderboard is unavailable offline — flight works normally.
+          </p>
+
+          <ol id="lb-list" class="lb-list"></ol>
+          <p id="lb-empty" class="lb-empty" hidden>No flights yet — be the first!</p>
+
+          <div class="lb-divider"></div>
+
+          <h3 id="lb-stats-title" class="lb-section-title">Flight log</h3>
+          <div class="lb-stats-grid">
+            <div class="lb-stat-cell">
+              <span id="lb-stat-all-label" class="stat-label">Best</span>
+              <span id="lb-stat-all-val" class="lb-stat-val hud-num">0</span>
+            </div>
+            <div class="lb-stat-cell">
+              <span id="lb-stat-daily-label" class="stat-label">Today</span>
+              <span id="lb-stat-daily-val" class="lb-stat-val hud-num">0</span>
+            </div>
+            <div class="lb-stat-cell">
+              <span id="lb-stat-runs-label" class="stat-label">Flights</span>
+              <span id="lb-stat-runs-val" class="lb-stat-val hud-num">0</span>
+            </div>
+            <div class="lb-stat-cell">
+              <span id="lb-stat-streak-label" class="stat-label">Best streak</span>
+              <span id="lb-stat-streak-val" class="lb-stat-val hud-num">0</span>
+            </div>
+            <div class="lb-stat-cell">
+              <span id="lb-stat-distance-label" class="stat-label">Distance</span>
+              <span id="lb-stat-distance-val" class="lb-stat-val hud-num">0 m</span>
+            </div>
+            <div class="lb-stat-cell">
+              <span id="lb-stat-lanterns-label" class="stat-label">Lanterns</span>
+              <span id="lb-stat-lanterns-val" class="lb-stat-val hud-num">0</span>
+            </div>
+            <div class="lb-stat-cell">
+              <span id="lb-stat-speed-label" class="stat-label">Top speed</span>
+              <span id="lb-stat-speed-val" class="lb-stat-val hud-num">0.0</span>
+            </div>
+          </div>
+
+          <div class="lb-name-editor">
+            <label id="lb-name-label" class="stat-label" for="lb-name-input">Name</label>
+            <div class="name-input-row">
+              <input
+                id="lb-name-input"
+                class="ema-input"
+                type="text"
+                maxlength="20"
+                autocomplete="nickname"
+                placeholder="Your name"
+              />
+              <button id="btn-lb-save-name" class="hud-btn hud-btn-primary" type="button">
+                Save
+              </button>
+            </div>
           </div>
         </div>
       </div>
