@@ -6,6 +6,7 @@ use crate::i18n::Locale;
 pub enum UiCommand {
     ToggleMode,
     ToggleLocale,
+    ToggleMute,
     TogglePause,
     Restart,
     RestartIfInactive,
@@ -90,6 +91,7 @@ mod web {
         wetness_fill_el: Element,
         mode_btn: Element,
         lang_btn: Element,
+        mute_btn: Element,
         pause_btn: Element,
         pause_overlay: Element,
         pause_title_el: Element,
@@ -122,6 +124,7 @@ mod web {
 
             let mode_btn = el(&doc, "btn-mode")?;
             let lang_btn = el(&doc, "btn-lang")?;
+            let mute_btn = el(&doc, "btn-mute")?;
             let pause_btn = el(&doc, "btn-pause")?;
 
             let pause_overlay = el(&doc, "hud-pause-overlay")?;
@@ -142,6 +145,7 @@ mod web {
 
             wire_button_stop_and_emit(&mode_btn, &commands, UiCommand::ToggleMode, &mut closures);
             wire_button_stop_and_emit(&lang_btn, &commands, UiCommand::ToggleLocale, &mut closures);
+            wire_button_stop_and_emit(&mute_btn, &commands, UiCommand::ToggleMute, &mut closures);
             wire_button_stop_and_emit(&pause_btn, &commands, UiCommand::TogglePause, &mut closures);
             wire_button_stop_and_emit(
                 &resume_btn,
@@ -261,6 +265,7 @@ mod web {
                 wetness_fill_el,
                 mode_btn,
                 lang_btn,
+                mute_btn,
                 pause_btn,
                 pause_overlay,
                 pause_title_el,
@@ -291,7 +296,15 @@ mod web {
             save_locale(locale);
         }
 
-        pub fn sync(&self, snapshot: &WorldSnapshot, locale: Locale, paused: bool) {
+        pub fn sync(
+            &self,
+            snapshot: &WorldSnapshot,
+            locale: Locale,
+            paused: bool,
+            muted: bool,
+            audio_unlocked: bool,
+            reduced_motion: bool,
+        ) {
             let s = locale.strings();
             let mode_attr = match snapshot.mode {
                 GameMode::Classic => "classic",
@@ -344,6 +357,21 @@ mod web {
                 "data-paused",
                 if paused { "true" } else { "false" },
             );
+            set_attr(
+                &self.root,
+                "data-muted",
+                if muted { "true" } else { "false" },
+            );
+            set_attr(
+                &self.root,
+                "data-audio-unlocked",
+                if audio_unlocked { "true" } else { "false" },
+            );
+            set_attr(
+                &self.root,
+                "data-reduced-motion",
+                if reduced_motion { "true" } else { "false" },
+            );
 
             let is_night = snapshot.day_phase == kaze_core::DayPhase::LanternFestival;
             set_attr(
@@ -371,6 +399,13 @@ mod web {
 
             set_text(&self.mode_btn, other_mode_text);
             set_text(&self.lang_btn, s.language_toggle);
+            let mute_label = if muted { s.sound_off } else { s.sound_on };
+            set_text(&self.mute_btn, mute_label);
+            set_attr(
+                &self.mute_btn,
+                "aria-pressed",
+                if muted { "true" } else { "false" },
+            );
             set_text(&self.pause_btn, if paused { s.resume } else { s.pause });
 
             set_text(&self.pause_title_el, s.paused_label);
@@ -413,7 +448,16 @@ mod native {
 
         pub fn persist_locale(&self, _locale: Locale) {}
 
-        pub fn sync(&self, _snapshot: &WorldSnapshot, _locale: Locale, _paused: bool) {}
+        pub fn sync(
+            &self,
+            _snapshot: &WorldSnapshot,
+            _locale: Locale,
+            _paused: bool,
+            _muted: bool,
+            _audio_unlocked: bool,
+            _reduced_motion: bool,
+        ) {
+        }
     }
 }
 

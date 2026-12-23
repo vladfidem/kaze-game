@@ -1,8 +1,10 @@
-pub mod scene;
+pub mod effects;
+pub mod palette;
 
 use std::sync::Arc;
 
-use kaze_core::{GameMode, Simulation, WorldSnapshot};
+use bytemuck::{Pod, Zeroable};
+use kaze_core::{GameMode, SimEvent, Simulation, WorldSnapshot};
 use winit::application::ApplicationHandler;
 #[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
@@ -12,32 +14,39 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::audio::AudioEngine;
 use crate::i18n::Locale;
 use crate::input::{FixedStepper, InputController};
+use crate::meshes::math::Vec3;
+use crate::meshes::{build_diorama_mesh, SceneMesh, Vertex3D};
 use crate::ui::{HudHandle, UiCommand};
-use scene::{build_scene_vertices, clear_color_for_phase, Vertex};
+use effects::VisualEffects;
+use palette::srgb_rgb_to_color;
 
-pub use scene::srgb_to_linear;
+pub use palette::{srgb_to_linear, washi_clear_color, WASHI_CREAM_SRGB};
 
-pub const WASHI_CREAM_SRGB: [u8; 3] = [0xF4, 0xED, 0xE1];
 const INITIAL_VERTEX_CAPACITY: usize = 4096;
 const DEFAULT_SEED: u64 = 42;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
 #[cfg(target_arch = "wasm32")]
 const CANVAS_ID: &str = "kaze-canvas";
 
-pub fn washi_clear_color(format: wgpu::TextureFormat) -> wgpu::Color {
-    let [r, g, b] = WASHI_CREAM_SRGB.map(|v| f64::from(v) / 255.0);
-    if format.is_srgb() {
-        wgpu::Color {
-            r: srgb_to_linear(r),
-            g: srgb_to_linear(g),
-            b: srgb_to_linear(b),
-            a: 1.0,
-        }
-    } else {
-        wgpu::Color { r, g, b, a: 1.0 }
-    }
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SceneUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub sun_dir_time: [f32; 4],
+    pub sun_color_wet: [f32; 4],
+    pub ambient_sky_night: [f32; 4],
+    pub ambient_ground_fog: [f32; 4],
+    pub fog_color_unused: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct PostUniforms {
+    pub params: [f32; 4],
 }
 
 struct Renderer {
@@ -45,9 +54,20 @@ struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
-    vertex_capacity: usize,
+    opaque_pipeline: wgpu::RenderPipeline,
+    translucent_pipeline: wgpu::RenderPipeline,
+    post_pipeline: wgpu::RenderPipeline,
+    scene_uniform_buf: wgpu::Buffer,
+    scene_bind_group: wgpu::BindGroup,
+    post_uniform_buf: wgpu::Buffer,
+    post_bind_group: wgpu::BindGroup,
+    opaque_vertex_buf: wgpu::Buffer,
+    opaque_capacity: usize,
+    translucent_vertex_buf: wgpu::Buffer,
+    translucent_capacity: usize,
+    depth_texture: Option<wgpu::Texture>,
+    depth_view: Option<wgpu::TextureView>,
+    mesh_scratch: SceneMesh,
     is_srgb: bool,
     configured: bool,
 }
@@ -67,6 +87,20 @@ fn viewport_physical_size() -> Option<(u32, u32)> {
         return None;
     }
     Some(((width * dpr).round() as u32, (height * dpr).round() as u32))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn query_prefers_reduced_motion() -> bool {
+    web_sys::window()
+        .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok())
+        .flatten()
+        .map(|mq| mq.matches())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn query_prefers_reduced_motion() -> bool {
+    false
 }
 
 pub fn resolve_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
@@ -89,14 +123,37 @@ fn initial_surface_size(window: &Window) -> (u32, u32) {
     (size.width, size.height)
 }
 
-fn create_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-    let byte_size = (capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress;
+fn create_vertex_buffer(device: &wgpu::Device, label: &str, capacity: usize) -> wgpu::Buffer {
+    let byte_size = (capacity * std::mem::size_of::<Vertex3D>()) as wgpu::BufferAddress;
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("kaze-greybox-vertices"),
-        size: byte_size.max(std::mem::size_of::<Vertex>() as wgpu::BufferAddress),
+        label: Some(label),
+        size: byte_size.max(std::mem::size_of::<Vertex3D>() as wgpu::BufferAddress),
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+fn create_depth_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kaze-depth-texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
 impl Renderer {
@@ -170,32 +227,189 @@ impl Renderer {
         };
 
         let configured = width > 0 && height > 0;
-        if configured {
+        let (depth_texture, depth_view) = if configured {
             surface.configure(&device, &config);
-        }
+            let (tex, view) = create_depth_target(&device, width, height);
+            (Some(tex), Some(view))
+        } else {
+            (None, None)
+        };
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kaze-greybox-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("greybox.wgsl").into()),
+        // --- Diorama 3D pipelines (opaque + translucent) ---
+        let diorama_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kaze-diorama-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/diorama.wgsl").into()),
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("kaze-greybox-layout"),
-            bind_group_layouts: &[],
+        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kaze-scene-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let scene_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kaze-scene-uniforms"),
+            size: std::mem::size_of::<SceneUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kaze-scene-bg"),
+            layout: &scene_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: scene_uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kaze-diorama-layout"),
+            bind_group_layouts: &[&scene_bgl],
             push_constant_ranges: &[],
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kaze-greybox-pipeline"),
-            layout: Some(&pipeline_layout),
+        let opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kaze-diorama-opaque"),
+            layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &diorama_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Vertex::LAYOUT],
+                buffers: &[Vertex3D::LAYOUT],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &diorama_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let translucent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kaze-diorama-translucent"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &diorama_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Vertex3D::LAYOUT],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &diorama_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // --- Washi paper grain post overlay pipeline (3-vertex full-screen tri, no VBO) ---
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kaze-washi-post-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/washi_post.wgsl").into()),
+        });
+
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kaze-post-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let post_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kaze-post-uniforms"),
+            size: std::mem::size_of::<PostUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let post_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kaze-post-bg"),
+            layout: &post_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: post_uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kaze-post-layout"),
+            bind_group_layouts: &[&post_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kaze-washi-post-pipeline"),
+            layout: Some(&post_layout),
+            vertex: wgpu::VertexState {
+                module: &post_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -219,11 +433,17 @@ impl Renderer {
             cache: None,
         });
 
-        let vertex_buffer = create_vertex_buffer(&device, INITIAL_VERTEX_CAPACITY);
+        let opaque_vertex_buf =
+            create_vertex_buffer(&device, "kaze-opaque-vertices", INITIAL_VERTEX_CAPACITY);
+        let translucent_vertex_buf = create_vertex_buffer(
+            &device,
+            "kaze-translucent-vertices",
+            INITIAL_VERTEX_CAPACITY,
+        );
         let is_srgb = format.is_srgb();
 
         log::info!(
-            "wgpu surface ready: {format:?} (srgb={is_srgb}), {width}x{height}, configured={configured}"
+            "wgpu diorama ready: {format:?} (srgb={is_srgb}), {width}x{height}, configured={configured}"
         );
 
         Ok(Self {
@@ -231,9 +451,20 @@ impl Renderer {
             device,
             queue,
             config,
-            pipeline,
-            vertex_buffer,
-            vertex_capacity: INITIAL_VERTEX_CAPACITY,
+            opaque_pipeline,
+            translucent_pipeline,
+            post_pipeline,
+            scene_uniform_buf,
+            scene_bind_group,
+            post_uniform_buf,
+            post_bind_group,
+            opaque_vertex_buf,
+            opaque_capacity: INITIAL_VERTEX_CAPACITY,
+            translucent_vertex_buf,
+            translucent_capacity: INITIAL_VERTEX_CAPACITY,
+            depth_texture,
+            depth_view,
+            mesh_scratch: SceneMesh::default(),
             is_srgb,
             configured,
         })
@@ -302,73 +533,189 @@ impl Renderer {
         if width == 0 || height == 0 {
             self.config.width = width;
             self.config.height = height;
+            self.depth_texture = None;
+            self.depth_view = None;
             self.configured = false;
             return;
         }
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        let (tex, view) = create_depth_target(&self.device, width, height);
+        self.depth_texture = Some(tex);
+        self.depth_view = Some(view);
         self.configured = true;
     }
 
     fn reconfigure(&mut self) {
         if self.config.width > 0 && self.config.height > 0 {
-            self.surface.configure(&self.device, &self.config);
-            self.configured = true;
+            self.resize(self.config.width, self.config.height);
         } else {
+            self.depth_texture = None;
+            self.depth_view = None;
             self.configured = false;
         }
     }
 
-    fn ensure_vertex_capacity(&mut self, needed: usize) {
-        if needed <= self.vertex_capacity {
+    fn ensure_opaque_capacity(&mut self, needed: usize) {
+        if needed <= self.opaque_capacity {
             return;
         }
-        let mut next = self.vertex_capacity.max(INITIAL_VERTEX_CAPACITY);
+        let mut next = self.opaque_capacity.max(INITIAL_VERTEX_CAPACITY);
         while next < needed {
             next = next.saturating_mul(2);
         }
-        self.vertex_buffer = create_vertex_buffer(&self.device, next);
-        self.vertex_capacity = next;
+        self.opaque_vertex_buf = create_vertex_buffer(&self.device, "kaze-opaque-vertices", next);
+        self.opaque_capacity = next;
     }
 
-    fn render(&mut self, snapshot: &WorldSnapshot) -> Result<(), wgpu::SurfaceError> {
-        if !self.configured {
+    fn ensure_translucent_capacity(&mut self, needed: usize) {
+        if needed <= self.translucent_capacity {
+            return;
+        }
+        let mut next = self.translucent_capacity.max(INITIAL_VERTEX_CAPACITY);
+        while next < needed {
+            next = next.saturating_mul(2);
+        }
+        self.translucent_vertex_buf =
+            create_vertex_buffer(&self.device, "kaze-translucent-vertices", next);
+        self.translucent_capacity = next;
+    }
+
+    fn render(
+        &mut self,
+        snapshot: &WorldSnapshot,
+        fx: &VisualEffects,
+    ) -> Result<(), wgpu::SurfaceError> {
+        if !self.configured || self.depth_view.is_none() {
             return Ok(());
         }
 
-        let vertices = build_scene_vertices(
-            snapshot,
-            self.config.width,
-            self.config.height,
-            self.is_srgb,
-        );
-        if !vertices.is_empty() {
-            self.ensure_vertex_capacity(vertices.len());
-            self.queue
-                .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        let rig = fx.camera_rig(self.config.width, self.config.height);
+        let pal = fx.palette();
+        build_diorama_mesh(snapshot, fx, &rig, self.is_srgb, &mut self.mesh_scratch);
+
+        if !self.mesh_scratch.opaque.is_empty() {
+            self.ensure_opaque_capacity(self.mesh_scratch.opaque.len());
+            self.queue.write_buffer(
+                &self.opaque_vertex_buf,
+                0,
+                bytemuck::cast_slice(&self.mesh_scratch.opaque),
+            );
+        }
+        if !self.mesh_scratch.translucent.is_empty() {
+            self.ensure_translucent_capacity(self.mesh_scratch.translucent.len());
+            self.queue.write_buffer(
+                &self.translucent_vertex_buf,
+                0,
+                bytemuck::cast_slice(&self.mesh_scratch.translucent),
+            );
         }
 
+        let sun_dir = Vec3::from_array(pal.sun_dir).normalize();
+        let sun_col = srgb_rgb_to_color(pal.sun_color, 1.0, self.is_srgb);
+        let amb_sky = srgb_rgb_to_color(pal.ambient_sky, 1.0, self.is_srgb);
+        let amb_ground = srgb_rgb_to_color(pal.ambient_ground, 1.0, self.is_srgb);
+        let fog_col = srgb_rgb_to_color(pal.fog, 1.0, self.is_srgb);
+
+        let scene_uniforms = SceneUniforms {
+            view_proj: rig.view_proj.to_cols_array_2d(),
+            sun_dir_time: [sun_dir.x, sun_dir.y, sun_dir.z, fx.time_s()],
+            sun_color_wet: [sun_col[0], sun_col[1], sun_col[2], snapshot.wetness],
+            ambient_sky_night: [amb_sky[0], amb_sky[1], amb_sky[2], pal.night_factor],
+            ambient_ground_fog: [
+                amb_ground[0],
+                amb_ground[1],
+                amb_ground[2],
+                0.72 + pal.night_factor * 0.12,
+            ],
+            fog_color_unused: [fog_col[0], fog_col[1], fog_col[2], rig.eye.z],
+        };
+        self.queue.write_buffer(
+            &self.scene_uniform_buf,
+            0,
+            bytemuck::bytes_of(&scene_uniforms),
+        );
+
+        let post_uniforms = PostUniforms {
+            params: [
+                fx.time_s(),
+                pal.night_factor,
+                if self.is_srgb { 1.0 } else { 0.0 },
+                rig.aspect,
+            ],
+        };
+        self.queue.write_buffer(
+            &self.post_uniform_buf,
+            0,
+            bytemuck::bytes_of(&post_uniforms),
+        );
+
         let output = self.surface.get_current_texture()?;
-        let view = output
+        let color_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = self.depth_view.as_ref().expect("depth view verified above");
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kaze-greybox-encoder"),
+                label: Some("kaze-diorama-encoder"),
             });
 
-        let clear_color = clear_color_for_phase(snapshot.day_phase, self.is_srgb);
+        let clear_color = pal.clear_color(self.is_srgb);
+        // Pass 1: 3D Diorama (opaque depth-write, then translucent depth-test only).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("kaze-greybox-pass"),
+                label: Some("kaze-diorama-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+
+            if !self.mesh_scratch.opaque.is_empty() {
+                let bytes = (self.mesh_scratch.opaque.len() * std::mem::size_of::<Vertex3D>())
+                    as wgpu::BufferAddress;
+                pass.set_pipeline(&self.opaque_pipeline);
+                pass.set_vertex_buffer(0, self.opaque_vertex_buf.slice(0..bytes));
+                pass.draw(0..self.mesh_scratch.opaque.len() as u32, 0..1);
+            }
+
+            if !self.mesh_scratch.translucent.is_empty() {
+                let bytes = (self.mesh_scratch.translucent.len() * std::mem::size_of::<Vertex3D>())
+                    as wgpu::BufferAddress;
+                pass.set_pipeline(&self.translucent_pipeline);
+                pass.set_vertex_buffer(0, self.translucent_vertex_buf.slice(0..bytes));
+                pass.draw(0..self.mesh_scratch.translucent.len() as u32, 0..1);
+            }
+        }
+
+        // Pass 2: Full-screen subtle washi paper fiber grain & warm vignette overlay.
+        {
+            let mut post_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kaze-washi-post-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -376,13 +723,9 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-
-            if !vertices.is_empty() {
-                let bytes = (vertices.len() * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress;
-                pass.set_pipeline(&self.pipeline);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(0..bytes));
-                pass.draw(0..vertices.len() as u32, 0..1);
-            }
+            post_pass.set_pipeline(&self.post_pipeline);
+            post_pass.set_bind_group(0, &self.post_bind_group, &[]);
+            post_pass.draw(0..3, 0..1);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -430,6 +773,10 @@ struct App {
     hud: Option<HudHandle>,
     initializing: bool,
     sim: Simulation,
+    fx: VisualEffects,
+    audio: AudioEngine,
+    frame_events: Vec<SimEvent>,
+    last_frame_ms: Option<f64>,
     mode: GameMode,
     seed: u64,
     locale: Locale,
@@ -446,15 +793,24 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         let locale = Locale::En;
 
+        let reduced_motion = query_prefers_reduced_motion();
         let mode = GameMode::Classic;
         let seed = DEFAULT_SEED;
+        let sim = Simulation::new(seed, mode);
+        let mut fx = VisualEffects::new(reduced_motion);
+        fx.reset(&sim.snapshot());
+
         Self {
             proxy,
             window: None,
             renderer: None,
             hud: None,
             initializing: false,
-            sim: Simulation::new(seed, mode),
+            sim,
+            fx,
+            audio: AudioEngine::new(),
+            frame_events: Vec::with_capacity(16),
+            last_frame_ms: None,
             mode,
             seed,
             locale,
@@ -469,9 +825,12 @@ impl App {
         self.mode = mode;
         self.seed = self.seed.wrapping_add(1);
         self.sim.reset(self.seed, self.mode);
+        self.fx.reset(&self.sim.snapshot());
         self.paused = false;
+        self.audio.set_paused(false);
         self.input.reset();
         self.stepper.reset();
+        self.last_frame_ms = None;
     }
 
     fn toggle_mode(&mut self) {
@@ -487,8 +846,10 @@ impl App {
             return;
         }
         self.paused = !self.paused;
+        self.audio.set_paused(self.paused);
         self.input.reset();
         self.stepper.reset();
+        self.last_frame_ms = None;
     }
 
     fn toggle_locale(&mut self) {
@@ -507,16 +868,34 @@ impl App {
         let now_ms = self.clock.now_ms();
         for cmd in commands {
             match cmd {
-                UiCommand::ToggleMode => self.toggle_mode(),
-                UiCommand::ToggleLocale => self.toggle_locale(),
-                UiCommand::TogglePause => self.toggle_pause(),
-                UiCommand::Restart => self.restart(self.mode),
+                UiCommand::ToggleMute => {
+                    self.audio.unlock_on_gesture();
+                    self.audio.toggle_mute();
+                }
+                UiCommand::ToggleMode => {
+                    self.audio.unlock_on_gesture();
+                    self.toggle_mode();
+                }
+                UiCommand::ToggleLocale => {
+                    self.audio.unlock_on_gesture();
+                    self.toggle_locale();
+                }
+                UiCommand::TogglePause => {
+                    self.audio.unlock_on_gesture();
+                    self.toggle_pause();
+                }
+                UiCommand::Restart => {
+                    self.audio.unlock_on_gesture();
+                    self.restart(self.mode);
+                }
                 UiCommand::RestartIfInactive => {
+                    self.audio.unlock_on_gesture();
                     if !self.sim.snapshot().active {
                         self.restart(self.mode);
                     }
                 }
                 UiCommand::FlapPress => {
+                    self.audio.unlock_on_gesture();
                     if !self.sim.snapshot().active {
                         self.restart(self.mode);
                     } else if !self.paused {
@@ -527,6 +906,8 @@ impl App {
                 UiCommand::VisibilityHidden => {
                     self.input.reset();
                     self.stepper.reset();
+                    self.last_frame_ms = None;
+                    self.audio.set_paused(true);
                 }
             }
         }
@@ -607,6 +988,7 @@ impl ApplicationHandler<AppEvent> for App {
                     window.request_redraw();
                 }
                 self.stepper.reset();
+                self.last_frame_ms = None;
                 self.renderer = Some(renderer);
             }
             AppEvent::RendererReady(Err(err)) => {
@@ -636,6 +1018,8 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::Focused(false) => {
                 self.input.reset();
                 self.stepper.reset();
+                self.last_frame_ms = None;
+                self.audio.set_paused(true);
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -651,24 +1035,27 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 };
                 match event.state {
-                    ElementState::Pressed if !event.repeat => match code {
-                        KeyCode::Space | KeyCode::ArrowUp | KeyCode::KeyW => {
-                            if !self.sim.snapshot().active && code == KeyCode::Space {
-                                self.restart(self.mode);
-                            } else if !self.paused {
-                                self.input.press(self.clock.now_ms());
+                    ElementState::Pressed if !event.repeat => {
+                        self.audio.unlock_on_gesture();
+                        match code {
+                            KeyCode::Space | KeyCode::ArrowUp | KeyCode::KeyW => {
+                                if !self.sim.snapshot().active && code == KeyCode::Space {
+                                    self.restart(self.mode);
+                                } else if !self.paused {
+                                    self.input.press(self.clock.now_ms());
+                                }
                             }
-                        }
-                        KeyCode::KeyP | KeyCode::Escape => self.toggle_pause(),
-                        KeyCode::KeyR => self.restart(self.mode),
-                        KeyCode::Enter => {
-                            if !self.sim.snapshot().active {
-                                self.restart(self.mode);
+                            KeyCode::KeyP | KeyCode::Escape => self.toggle_pause(),
+                            KeyCode::KeyR => self.restart(self.mode),
+                            KeyCode::Enter => {
+                                if !self.sim.snapshot().active {
+                                    self.restart(self.mode);
+                                }
                             }
+                            KeyCode::KeyM => self.toggle_mode(),
+                            _ => {}
                         }
-                        KeyCode::KeyM => self.toggle_mode(),
-                        _ => {}
-                    },
+                    }
                     ElementState::Released => {
                         if matches!(code, KeyCode::Space | KeyCode::ArrowUp | KeyCode::KeyW) {
                             self.input.release();
@@ -683,6 +1070,7 @@ impl ApplicationHandler<AppEvent> for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    self.audio.unlock_on_gesture();
                     if !self.paused && self.sim.snapshot().active {
                         self.input.press(self.clock.now_ms());
                     }
@@ -691,6 +1079,7 @@ impl ApplicationHandler<AppEvent> for App {
             },
             WindowEvent::Touch(touch) => match touch.phase {
                 TouchPhase::Started => {
+                    self.audio.unlock_on_gesture();
                     if !self.paused && self.sim.snapshot().active {
                         self.input.press(self.clock.now_ms());
                     }
@@ -700,19 +1089,33 @@ impl ApplicationHandler<AppEvent> for App {
             },
             WindowEvent::RedrawRequested => {
                 self.drain_ui_commands();
+                self.fx.set_reduced_motion(query_prefers_reduced_motion());
 
                 let now_ms = self.clock.now_ms();
+                let frame_dt_s = match self.last_frame_ms.replace(now_ms) {
+                    Some(prev) => ((now_ms - prev) / 1000.0).clamp(0.0, 0.05) as f32,
+                    None => 0.0,
+                };
+
+                self.frame_events.clear();
                 let ticks = self.stepper.tick_at(now_ms / 1000.0);
                 if !self.paused {
                     for _ in 0..ticks {
                         let input = self.input.next_input(now_ms);
-                        let _ = self.sim.step(input);
+                        let evs = self.sim.step(input);
+                        self.frame_events.extend(evs);
                     }
                 }
 
                 let snapshot = self.sim.snapshot();
+                if !self.paused {
+                    self.fx.update(&snapshot, &self.frame_events, frame_dt_s);
+                }
+                self.audio
+                    .update(&snapshot, &self.frame_events, self.paused);
+
                 if let Some(renderer) = &mut self.renderer {
-                    match renderer.render(&snapshot) {
+                    match renderer.render(&snapshot, &self.fx) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(window) = &self.window {
@@ -737,7 +1140,14 @@ impl ApplicationHandler<AppEvent> for App {
                 }
 
                 if let Some(hud) = &self.hud {
-                    hud.sync(&snapshot, self.locale, self.paused);
+                    hud.sync(
+                        &snapshot,
+                        self.locale,
+                        self.paused,
+                        self.audio.is_muted(),
+                        self.audio.is_unlocked(),
+                        self.fx.reduced_motion(),
+                    );
                 }
             }
             _ => {}
@@ -774,33 +1184,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn srgb_to_linear_endpoints_and_curve() {
-        assert_eq!(srgb_to_linear(0.0), 0.0);
-        assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-12);
-        assert!((srgb_to_linear(0.04045) - (0.04045 / 12.92)).abs() < 1e-12);
-        assert!(srgb_to_linear(0.5) < 0.5);
-        assert_eq!(srgb_to_linear(-0.5), 0.0);
-        assert_eq!(srgb_to_linear(1.5), 1.0);
-    }
-
-    #[test]
-    fn washi_clear_color_for_srgb_and_non_srgb_formats() {
-        let [er, eg, eb] = WASHI_CREAM_SRGB.map(|v| f64::from(v) / 255.0);
-
-        let non_srgb = washi_clear_color(wgpu::TextureFormat::Rgba8Unorm);
-        assert!((non_srgb.r - er).abs() < 1e-12);
-        assert!((non_srgb.g - eg).abs() < 1e-12);
-        assert!((non_srgb.b - eb).abs() < 1e-12);
-        assert_eq!(non_srgb.a, 1.0);
-
-        let srgb = washi_clear_color(wgpu::TextureFormat::Bgra8UnormSrgb);
-        assert!((srgb.r - srgb_to_linear(er)).abs() < 1e-12);
-        assert!((srgb.g - srgb_to_linear(eg)).abs() < 1e-12);
-        assert!((srgb.b - srgb_to_linear(eb)).abs() < 1e-12);
-        assert_eq!(srgb.a, 1.0);
-        assert!(srgb.r < non_srgb.r);
-        assert!(srgb.g < non_srgb.g);
-        assert!(srgb.b < non_srgb.b);
+    fn uniform_structs_are_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<SceneUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<PostUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 16);
     }
 
     #[test]

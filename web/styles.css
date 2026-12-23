@@ -47,8 +47,7 @@ body {
 }
 
 #kaze-canvas:focus-visible {
-  outline: 2px solid var(--kaze-vermilion);
-  outline-offset: -2px;
+  outline: none;
 }
 
 #kaze-hud {
@@ -184,6 +183,12 @@ body {
   outline-offset: 2px;
 }
 
+.hud-btn[aria-pressed="true"] {
+  color: var(--kaze-muted);
+  border-color: var(--kaze-cedar);
+  background: rgba(250, 245, 236, 0.72);
+}
+
 .hud-btn-primary {
   background: var(--kaze-vermilion);
   border-color: #a83b24;
@@ -257,6 +262,19 @@ body {
   display: flex;
   justify-content: center;
   gap: 10px;
+}
+
+@media (max-width: 520px) {
+  .hud-right {
+    gap: 4px;
+    max-width: 68vw;
+  }
+
+  .hud-btn {
+    font-size: 0.78rem;
+    padding: 5px 8px;
+    min-height: 30px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
