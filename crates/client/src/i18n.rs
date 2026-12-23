@@ -79,6 +79,7 @@ pub struct Strings {
     pub save: &'static str,
     pub offline_notice: &'static str,
     pub wetness_label: &'static str,
+    pub speed_label: &'static str,
     pub streak_label: &'static str,
     pub best_streak_label: &'static str,
     pub paused_label: &'static str,
@@ -121,6 +122,7 @@ pub const UK: Strings = Strings {
     save: "Зберегти",
     offline_notice: "Рейтинг недоступний офлайн — політ працює без обмежень.",
     wetness_label: "Волога",
+    speed_label: "Швидкість",
     streak_label: "Серія",
     best_streak_label: "Найкраща серія",
     paused_label: "На паузі",
@@ -163,6 +165,7 @@ pub const EN: Strings = Strings {
     save: "Save",
     offline_notice: "Leaderboard is unavailable offline — flight works normally.",
     wetness_label: "Wetness",
+    speed_label: "Speed",
     streak_label: "Streak",
     best_streak_label: "Best streak",
     paused_label: "Paused",
@@ -216,7 +219,7 @@ pub fn detect_browser_locale() -> Locale {
 mod tests {
     use super::*;
 
-    fn all_fields(s: &Strings) -> [&'static str; 39] {
+    fn all_fields(s: &Strings) -> [&'static str; 40] {
         [
             s.title,
             s.play,
@@ -237,6 +240,7 @@ mod tests {
             s.save,
             s.offline_notice,
             s.wetness_label,
+            s.speed_label,
             s.streak_label,
             s.best_streak_label,
             s.paused_label,

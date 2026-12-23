@@ -173,10 +173,13 @@ mod web {
         root: Element,
         ema_layer: Element,
         score_el: Element,
-        mode_tag_el: Element,
         streak_wrap: Element,
         streak_label_el: Element,
         streak_val_el: Element,
+        speed_label_el: Element,
+        speed_val_el: Element,
+        speed_fill_el: Element,
+        wetness_wrap: Element,
         wetness_label_el: Element,
         wetness_fill_el: Element,
         route_btn: Element,
@@ -187,6 +190,7 @@ mod web {
         pause_btn: Element,
         pause_overlay: Element,
         pause_title_el: Element,
+        pause_settings_title_el: Element,
         resume_btn: Element,
         pause_restart_btn: Element,
         crash_overlay: Element,
@@ -201,6 +205,7 @@ mod web {
         crash_save_name_btn: Element,
         crash_skip_name_btn: Element,
         crash_restart_btn: Element,
+        crash_leaderboard_btn: Element,
         lb_overlay: Element,
         lb_title_el: Element,
         lb_close_btn: Element,
@@ -243,10 +248,13 @@ mod web {
             let ema_layer = el(&doc, "kaze-ema-layer")?;
 
             let score_el = el(&doc, "hud-score")?;
-            let mode_tag_el = el(&doc, "hud-mode-tag")?;
             let streak_wrap = el(&doc, "hud-streak-wrap")?;
             let streak_label_el = el(&doc, "hud-streak-label")?;
             let streak_val_el = el(&doc, "hud-streak-val")?;
+            let speed_label_el = el(&doc, "hud-speed-label")?;
+            let speed_val_el = el(&doc, "hud-speed-val")?;
+            let speed_fill_el = el(&doc, "hud-speed-fill")?;
+            let wetness_wrap = el(&doc, "hud-wetness-wrap")?;
             let wetness_label_el = el(&doc, "hud-wetness-label")?;
             let wetness_fill_el = el(&doc, "hud-wetness-fill")?;
 
@@ -259,6 +267,7 @@ mod web {
 
             let pause_overlay = el(&doc, "hud-pause-overlay")?;
             let pause_title_el = el(&doc, "hud-pause-title")?;
+            let pause_settings_title_el = el(&doc, "hud-pause-settings-title")?;
             let resume_btn = el(&doc, "btn-resume")?;
             let pause_restart_btn = el(&doc, "btn-pause-restart")?;
 
@@ -274,6 +283,7 @@ mod web {
             let crash_save_name_btn = el(&doc, "btn-crash-save-name")?;
             let crash_skip_name_btn = el(&doc, "btn-crash-skip-name")?;
             let crash_restart_btn = el(&doc, "btn-crash-restart")?;
+            let crash_leaderboard_btn = el(&doc, "btn-crash-leaderboard")?;
 
             let lb_overlay = el(&doc, "hud-leaderboard-overlay")?;
             let lb_title_el = el(&doc, "lb-title")?;
@@ -333,6 +343,12 @@ mod web {
                 &crash_restart_btn,
                 &commands,
                 UiCommand::Restart,
+                &mut closures,
+            );
+            wire_button_stop_and_emit(
+                &crash_leaderboard_btn,
+                &commands,
+                UiCommand::OpenLeaderboard,
                 &mut closures,
             );
             wire_button_stop_and_emit(
@@ -477,10 +493,13 @@ mod web {
                 root,
                 ema_layer,
                 score_el,
-                mode_tag_el,
                 streak_wrap,
                 streak_label_el,
                 streak_val_el,
+                speed_label_el,
+                speed_val_el,
+                speed_fill_el,
+                wetness_wrap,
                 wetness_label_el,
                 wetness_fill_el,
                 route_btn,
@@ -491,6 +510,7 @@ mod web {
                 pause_btn,
                 pause_overlay,
                 pause_title_el,
+                pause_settings_title_el,
                 resume_btn,
                 pause_restart_btn,
                 crash_overlay,
@@ -505,6 +525,7 @@ mod web {
                 crash_save_name_btn,
                 crash_skip_name_btn,
                 crash_restart_btn,
+                crash_leaderboard_btn,
                 lb_overlay,
                 lb_title_el,
                 lb_close_btn,
@@ -645,10 +666,6 @@ mod web {
                 GameMode::Classic => s.mode_classic,
                 GameMode::Zen => s.mode_zen,
             };
-            let other_mode_text = match snapshot.mode {
-                GameMode::Classic => s.mode_zen,
-                GameMode::Zen => s.mode_classic,
-            };
             let daily_best = if state.profile.daily_date == state.today_utc {
                 state.profile.daily_best
             } else {
@@ -675,6 +692,11 @@ mod web {
             set_attr(
                 &self.root,
                 "data-crane-vx",
+                &format!("{:.3}", snapshot.crane.vx),
+            );
+            set_attr(
+                &self.root,
+                "data-speed",
                 &format!("{:.3}", snapshot.crane.vx),
             );
             set_attr(
@@ -721,6 +743,15 @@ mod web {
             );
             set_attr(
                 &self.root,
+                "data-haptics-enabled",
+                if state.reduced_motion {
+                    "false"
+                } else {
+                    "true"
+                },
+            );
+            set_attr(
+                &self.root,
                 "data-player-name",
                 state.profile.name.as_deref().unwrap_or(""),
             );
@@ -740,13 +771,28 @@ mod web {
             );
 
             set_text(&self.score_el, &snapshot.score.to_string());
-            set_text(&self.mode_tag_el, mode_text);
             set_text(&self.streak_label_el, s.streak_label);
             set_text(
                 &self.streak_val_el,
                 &snapshot.stats.current_streak.to_string(),
             );
-            set_hidden(&self.streak_wrap, snapshot.stats.current_streak == 0);
+            set_hidden(&self.streak_wrap, snapshot.stats.current_streak <= 1);
+
+            set_text(&self.speed_label_el, s.speed_label);
+            set_text(&self.speed_val_el, &format!("{:.1}", snapshot.crane.vx));
+            let speed_ratio = ((snapshot.crane.vx - 2.0) / 8.5).clamp(0.0, 1.0);
+            let speed_pct = (8.0 + speed_ratio * 92.0).round() as u32;
+            set_attr(
+                &self.speed_fill_el,
+                "style",
+                &format!("width: {speed_pct}%"),
+            );
+            let is_fast = snapshot.crane.diving || snapshot.crane.vx >= 6.8;
+            set_attr(
+                &self.speed_fill_el,
+                "data-fast",
+                if is_fast { "true" } else { "false" },
+            );
 
             set_text(&self.wetness_label_el, s.wetness_label);
             let wet_pct = (snapshot.wetness.clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -755,6 +801,7 @@ mod web {
                 "style",
                 &format!("width: {wet_pct}%"),
             );
+            set_hidden(&self.wetness_wrap, snapshot.wetness <= 0.02);
 
             let route_text = match state.route {
                 RouteKind::Endless => s.route_endless,
@@ -763,7 +810,7 @@ mod web {
             set_text(&self.route_btn, route_text);
             set_hidden(&self.route_btn, snapshot.mode != GameMode::Classic);
 
-            set_text(&self.mode_btn, other_mode_text);
+            set_text(&self.mode_btn, mode_text);
             set_text(&self.leaderboard_btn, s.leaderboard_btn);
             set_text(&self.lang_btn, s.language_toggle);
             let mute_label = if state.muted { s.sound_off } else { s.sound_on };
@@ -779,6 +826,7 @@ mod web {
             );
 
             set_text(&self.pause_title_el, s.paused_label);
+            set_text(&self.pause_settings_title_el, s.settings);
             set_text(&self.resume_btn, s.resume);
             set_text(&self.pause_restart_btn, s.restart);
             set_hidden(
@@ -802,6 +850,7 @@ mod web {
             set_text(&self.crash_save_name_btn, s.save);
             set_text(&self.crash_skip_name_btn, s.skip);
             set_text(&self.crash_restart_btn, s.restart);
+            set_text(&self.crash_leaderboard_btn, s.leaderboard_btn);
             let show_crash =
                 snapshot.mode == GameMode::Classic && !snapshot.active && !state.leaderboard_open;
             set_hidden(&self.crash_overlay, !show_crash);
@@ -887,7 +936,11 @@ mod web {
             self.last_lb_open.set(state.leaderboard_open);
             set_hidden(&self.lb_overlay, !state.leaderboard_open);
 
-            self.sync_ema_dom(state.projected_ema);
+            let show_ema = !state.paused && !state.leaderboard_open && snapshot.active;
+            set_hidden(&self.ema_layer, !show_ema);
+            if show_ema {
+                self.sync_ema_dom(state.projected_ema);
+            }
         }
     }
 }

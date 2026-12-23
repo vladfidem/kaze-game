@@ -68,6 +68,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var rgb = in.color.rgb * lit;
 
+    // Subtle warm atmospheric rim-light for rounded diorama forms.
+    let view_dir = normalize(vec3<f32>(0.0, 0.08, 1.0));
+    let rim = pow(max(1.0 - max(dot(n, view_dir), 0.0), 0.0001), 2.6) * 0.14;
+    let rim_color = mix(scene.sun_color_wet.rgb, scene.fog_color_unused.rgb, 0.35);
+    rgb = rgb + rim_color * rim * (1.0 - is_water * 0.75) * (1.0 - clamp(emissive, 0.0, 1.0));
+
     // Calm horizontal ukiyo-e water shimmer streaks (high Z freq, very gentle X drift).
     if (is_water > 0.5) {
         let wave_a = sin(in.world_pos.z * 4.2 + sin(in.world_pos.x * 0.45 + time_s * 0.9) * 1.1 - time_s * 0.55);
