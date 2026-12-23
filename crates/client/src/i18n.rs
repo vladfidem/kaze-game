@@ -1,0 +1,226 @@
+pub const LOCALE_STORAGE_KEY: &str = "kaze.locale";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Locale {
+    Uk,
+    #[default]
+    En,
+}
+
+impl Locale {
+    pub fn from_language_tag(tag: &str) -> Self {
+        let normalized = tag.trim().to_ascii_lowercase();
+        if normalized == "uk" || normalized.starts_with("uk-") || normalized.starts_with("uk_") {
+            Self::Uk
+        } else {
+            Self::En
+        }
+    }
+
+    pub fn resolve(saved: Option<Self>, system_tags: &[&str]) -> Self {
+        if let Some(locale) = saved {
+            return locale;
+        }
+        system_tags
+            .iter()
+            .map(|tag| tag.trim())
+            .find(|tag| !tag.is_empty())
+            .map_or(Self::En, Self::from_language_tag)
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Uk => "uk",
+            Self::En => "en",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "uk" => Some(Self::Uk),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Uk => Self::En,
+            Self::En => Self::Uk,
+        }
+    }
+
+    pub const fn strings(self) -> &'static Strings {
+        match self {
+            Self::Uk => &UK,
+            Self::En => &EN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Strings {
+    pub title: &'static str,
+    pub play: &'static str,
+    pub mode_classic: &'static str,
+    pub mode_zen: &'static str,
+    pub pause: &'static str,
+    pub resume: &'static str,
+    pub restart: &'static str,
+    pub settings: &'static str,
+    pub language_label: &'static str,
+    pub sound_on: &'static str,
+    pub sound_off: &'static str,
+    pub gates_label: &'static str,
+    pub best_label: &'static str,
+    pub daily_tab: &'static str,
+    pub all_time_tab: &'static str,
+    pub name_prompt: &'static str,
+    pub save: &'static str,
+    pub offline_notice: &'static str,
+}
+
+pub const UK: Strings = Strings {
+    title: "KAZE",
+    play: "Почати",
+    mode_classic: "Класика",
+    mode_zen: "Дзен",
+    pause: "Пауза",
+    resume: "Продовжити",
+    restart: "Ще раз",
+    settings: "Налаштування",
+    language_label: "Мова",
+    sound_on: "Звук увімк.",
+    sound_off: "Звук вимк.",
+    gates_label: "Брами",
+    best_label: "Рекорд",
+    daily_tab: "Сьогодні",
+    all_time_tab: "За весь час",
+    name_prompt: "Як підписати твого журавлика?",
+    save: "Зберегти",
+    offline_notice: "Рейтинг недоступний офлайн — політ працює без обмежень.",
+};
+
+pub const EN: Strings = Strings {
+    title: "KAZE",
+    play: "Play",
+    mode_classic: "Classic",
+    mode_zen: "Zen",
+    pause: "Pause",
+    resume: "Resume",
+    restart: "Fly again",
+    settings: "Settings",
+    language_label: "Language",
+    sound_on: "Sound on",
+    sound_off: "Sound off",
+    gates_label: "Gates",
+    best_label: "Best",
+    daily_tab: "Today",
+    all_time_tab: "All time",
+    name_prompt: "How should we sign your crane?",
+    save: "Save",
+    offline_notice: "Leaderboard is unavailable offline — flight works normally.",
+};
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_saved_locale() -> Option<Locale> {
+    let storage = web_sys::window()?.local_storage().ok()??;
+    let raw = storage.get_item(LOCALE_STORAGE_KEY).ok()??;
+    Locale::from_code(&raw)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_locale(locale: Locale) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let _ = storage.set_item(LOCALE_STORAGE_KEY, locale.code());
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn detect_browser_locale() -> Locale {
+    let Some(window) = web_sys::window() else {
+        return Locale::En;
+    };
+    let tag = window.navigator().language().unwrap_or_default();
+    Locale::resolve(load_saved_locale(), &[tag.as_str()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_fields(s: &Strings) -> [&'static str; 18] {
+        [
+            s.title,
+            s.play,
+            s.mode_classic,
+            s.mode_zen,
+            s.pause,
+            s.resume,
+            s.restart,
+            s.settings,
+            s.language_label,
+            s.sound_on,
+            s.sound_off,
+            s.gates_label,
+            s.best_label,
+            s.daily_tab,
+            s.all_time_tab,
+            s.name_prompt,
+            s.save,
+            s.offline_notice,
+        ]
+    }
+
+    #[test]
+    fn language_tag_detection() {
+        assert_eq!(Locale::from_language_tag("uk"), Locale::Uk);
+        assert_eq!(Locale::from_language_tag("uk-UA"), Locale::Uk);
+        assert_eq!(Locale::from_language_tag("uk_UA"), Locale::Uk);
+        assert_eq!(Locale::from_language_tag("UK-ua"), Locale::Uk);
+        assert_eq!(Locale::from_language_tag("  uk-UA  "), Locale::Uk);
+
+        assert_eq!(Locale::from_language_tag("en-US"), Locale::En);
+        assert_eq!(Locale::from_language_tag("ja-JP"), Locale::En);
+        assert_eq!(Locale::from_language_tag("ukr"), Locale::En);
+        assert_eq!(Locale::from_language_tag(""), Locale::En);
+    }
+
+    #[test]
+    fn resolve_respects_saved_override_and_empty_tags() {
+        assert_eq!(Locale::resolve(Some(Locale::En), &["uk-UA"]), Locale::En);
+        assert_eq!(Locale::resolve(Some(Locale::Uk), &["en-US"]), Locale::Uk);
+        assert_eq!(Locale::resolve(None, &[]), Locale::En);
+        assert_eq!(Locale::resolve(None, &["", "   "]), Locale::En);
+        assert_eq!(Locale::resolve(None, &["", "uk-UA"]), Locale::Uk);
+        assert_eq!(Locale::resolve(None, &["ja-JP", "uk-UA"]), Locale::En);
+    }
+
+    #[test]
+    fn code_roundtrip_and_toggle() {
+        assert_eq!(Locale::Uk.code(), "uk");
+        assert_eq!(Locale::En.code(), "en");
+        assert_eq!(Locale::from_code("uk"), Some(Locale::Uk));
+        assert_eq!(Locale::from_code("UK"), Some(Locale::Uk));
+        assert_eq!(Locale::from_code("en"), Some(Locale::En));
+        assert_eq!(Locale::from_code(" en "), Some(Locale::En));
+        assert_eq!(Locale::from_code("fr"), None);
+
+        assert_eq!(Locale::Uk.toggle(), Locale::En);
+        assert_eq!(Locale::En.toggle(), Locale::Uk);
+    }
+
+    #[test]
+    fn all_uk_and_en_strings_are_non_empty() {
+        for field in all_fields(Locale::Uk.strings()) {
+            assert!(!field.trim().is_empty());
+        }
+        for field in all_fields(Locale::En.strings()) {
+            assert!(!field.trim().is_empty());
+        }
+    }
+}
