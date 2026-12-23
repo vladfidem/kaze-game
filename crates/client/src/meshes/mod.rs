@@ -310,6 +310,203 @@ impl<'a> MeshWriter<'a> {
         }
     }
 
+    /// Flat XZ elliptical disc for organic onsen pools and soft pond reflections.
+    #[allow(clippy::too_many_arguments)]
+    fn disc_xz(
+        &mut self,
+        center: Vec3,
+        rx: f32,
+        rz: f32,
+        segments: usize,
+        inner_color: [f32; 4],
+        outer_color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        let step = std::f32::consts::TAU / segments as f32;
+        let n = Vec3::Y;
+        for i in 0..segments {
+            let a0 = i as f32 * step;
+            let a1 = (i + 1) as f32 * step;
+            let p1 = Vec3::new(center.x + a0.cos() * rx, center.y, center.z + a0.sin() * rz);
+            let p2 = Vec3::new(center.x + a1.cos() * rx, center.y, center.z + a1.sin() * rz);
+            self.out.push(Vertex3D {
+                pos: center.to_array(),
+                normal: n.to_array(),
+                color: inner_color,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: p2.to_array(),
+                normal: n.to_array(),
+                color: outer_color,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: p1.to_array(),
+                normal: n.to_array(),
+                color: outer_color,
+                material,
+            });
+        }
+    }
+
+    /// Rounded low-poly river-stone boulder dome for organic onsen pool rings.
+    #[allow(clippy::too_many_arguments)]
+    fn boulder(
+        &mut self,
+        center: Vec3,
+        rx: f32,
+        ry: f32,
+        rz: f32,
+        color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        let sides = 8usize;
+        let step = std::f32::consts::TAU / sides as f32;
+        let top = Vec3::new(center.x, center.y + ry, center.z);
+        for i in 0..sides {
+            let a0 = i as f32 * step;
+            let a1 = (i + 1) as f32 * step;
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+
+            let b0 = Vec3::new(center.x + c0 * rx, center.y - ry * 0.25, center.z + s0 * rz);
+            let b1 = Vec3::new(center.x + c1 * rx, center.y - ry * 0.25, center.z + s1 * rz);
+            let m0 = Vec3::new(
+                center.x + c0 * rx * 0.82,
+                center.y + ry * 0.56,
+                center.z + s0 * rz * 0.82,
+            );
+            let m1 = Vec3::new(
+                center.x + c1 * rx * 0.82,
+                center.y + ry * 0.56,
+                center.z + s1 * rz * 0.82,
+            );
+            self.quad(b0, b1, m1, m0, color, material);
+            self.tri(m0, m1, top, color, material);
+        }
+    }
+
+    fn lerp_col(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+        let u = t.clamp(0.0, 1.0);
+        [
+            a[0] + (b[0] - a[0]) * u,
+            a[1] + (b[1] - a[1]) * u,
+            a[2] + (b[2] - a[2]) * u,
+            a[3] + (b[3] - a[3]) * u,
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tri_grad_n(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        c: Vec3,
+        normal: Vec3,
+        ca: [f32; 4],
+        cb: [f32; 4],
+        cc: [f32; 4],
+        material: [f32; 4],
+    ) {
+        let n = normal.normalize().to_array();
+        self.out.push(Vertex3D {
+            pos: a.to_array(),
+            normal: n,
+            color: ca,
+            material,
+        });
+        self.out.push(Vertex3D {
+            pos: b.to_array(),
+            normal: n,
+            color: cb,
+            material,
+        });
+        self.out.push(Vertex3D {
+            pos: c.to_array(),
+            normal: n,
+            color: cc,
+            material,
+        });
+    }
+
+    /// Smooth multi-segment rounded rolling ukiyo-e ridge curve with seamless horizontal shading.
+    #[allow(clippy::too_many_arguments)]
+    fn rolling_ridge(
+        &mut self,
+        x0: f32,
+        x1: f32,
+        y_base: f32,
+        z_plane: f32,
+        peak_h: f32,
+        skew: f32,
+        segs: usize,
+        col_lit: [f32; 4],
+        col_shade: [f32; 4],
+        material: [f32; 4],
+    ) {
+        let ridge_h = |t: f32| -> f32 {
+            // Smooth bell-shaped curve with subtle horizontal asymmetry.
+            let skewed = t.powf(skew).clamp(0.0, 1.0);
+            let s = (skewed * std::f32::consts::PI).sin().max(0.0);
+            y_base + peak_h * s.powf(1.35)
+        };
+        let n = Vec3::new(0.0, 0.24, 0.97).normalize().to_array();
+
+        for i in 0..segs {
+            let t0 = i as f32 / segs as f32;
+            let t1 = (i + 1) as f32 / segs as f32;
+            let xa = x0 + (x1 - x0) * t0;
+            let xb = x0 + (x1 - x0) * t1;
+            let ya = ridge_h(t0);
+            let yb = ridge_h(t1);
+
+            let ba = Vec3::new(xa, y_base, z_plane);
+            let bb = Vec3::new(xb, y_base, z_plane);
+            let ta = Vec3::new(xa, ya, z_plane);
+            let tb = Vec3::new(xb, yb, z_plane);
+            let ca = Self::lerp_col(col_lit, col_shade, t0);
+            let cb = Self::lerp_col(col_lit, col_shade, t1);
+
+            self.out.push(Vertex3D {
+                pos: ba.to_array(),
+                normal: n,
+                color: ca,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: bb.to_array(),
+                normal: n,
+                color: cb,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: tb.to_array(),
+                normal: n,
+                color: cb,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: ba.to_array(),
+                normal: n,
+                color: ca,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: tb.to_array(),
+                normal: n,
+                color: cb,
+                material,
+            });
+            self.out.push(Vertex3D {
+                pos: ta.to_array(),
+                normal: n,
+                color: ca,
+                material,
+            });
+        }
+    }
+
     /// Flat XZ concentric ring for expanding pond water ripples.
     fn ring_xz(
         &mut self,
@@ -459,75 +656,161 @@ fn build_layer1_sky_and_mountains(
     let fuji_base = (((rig.anchor_x + para_far) / fuji_span).round()) * fuji_span - para_far;
     for offset in [-1.0, 0.0, 1.0] {
         let cx = fuji_base + offset * fuji_span;
-        let z_peak = -16.2;
-        let z_base = -16.6;
+        let z_fuji = -16.4;
         let y_base = -0.8;
         let y_mid = 4.2;
         let y_snow = 6.9;
         let y_top = 10.4;
 
-        let base_l = Vec3::new(cx - 14.0, y_base, z_base);
-        let base_c = Vec3::new(cx, y_base, z_peak + 0.55);
-        let base_r = Vec3::new(cx + 14.0, y_base, z_base);
+        let base_l = Vec3::new(cx - 14.0, y_base, z_fuji);
+        let base_c = Vec3::new(cx, y_base, z_fuji);
+        let base_r = Vec3::new(cx + 14.0, y_base, z_fuji);
 
-        let mid_l = Vec3::new(cx - 6.8, y_mid, z_base + 0.12);
-        let mid_c = Vec3::new(cx, y_mid, z_peak + 0.42);
-        let mid_r = Vec3::new(cx + 6.8, y_mid, z_base + 0.12);
+        let mid_l = Vec3::new(cx - 6.8, y_mid, z_fuji);
+        let mid_c = Vec3::new(cx, y_mid, z_fuji);
+        let mid_r = Vec3::new(cx + 6.8, y_mid, z_fuji);
 
-        let snow_l = Vec3::new(cx - 3.65, y_snow, z_peak + 0.05);
-        let snow_c_hi = Vec3::new(cx - 0.85, y_snow + 0.25, z_peak + 0.30);
-        let snow_c_mid = Vec3::new(cx, y_snow - 0.55, z_peak + 0.36);
-        let snow_c_lo = Vec3::new(cx + 0.95, y_snow + 0.18, z_peak + 0.30);
-        let snow_r = Vec3::new(cx + 3.65, y_snow, z_peak + 0.05);
+        let snow_l = Vec3::new(cx - 3.65, y_snow, z_fuji + 0.02);
+        let snow_c_hi = Vec3::new(cx - 0.85, y_snow + 0.25, z_fuji + 0.02);
+        let snow_c_mid = Vec3::new(cx, y_snow - 0.55, z_fuji + 0.02);
+        let snow_c_lo = Vec3::new(cx + 0.95, y_snow + 0.18, z_fuji + 0.02);
+        let snow_r = Vec3::new(cx + 3.65, y_snow, z_fuji + 0.02);
 
-        let crater_l = Vec3::new(cx - 1.15, y_top, z_peak);
-        let crater_r = Vec3::new(cx + 1.15, y_top, z_peak);
-        let crater_c = Vec3::new(cx, y_top - 0.16, z_peak + 0.14);
+        let crater_l = Vec3::new(cx - 1.15, y_top, z_fuji + 0.02);
+        let crater_r = Vec3::new(cx + 1.15, y_top, z_fuji + 0.02);
+        let crater_c = Vec3::new(cx, y_top - 0.16, z_fuji + 0.02);
 
         let body_mat = [0.10, 0.52, 0.0, 0.0];
         let snow_mat = [0.22, 0.36, 0.0, 0.0];
+        let fuji_n = Vec3::new(0.0, 0.22, 0.975).normalize();
+        let mtn_c_mid = MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.5);
+        let snow_c_mid_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.5);
 
-        // Lower volcanic skirt (continuous across center ridge, zero gap).
-        op.quad(base_l, base_c, mid_c, mid_l, mtn_mid_c, body_mat);
-        op.quad(base_c, base_r, mid_r, mid_c, mtn_far_c, body_mat);
+        // Lower volcanic skirt with smooth horizontal shading (no vertical center crease).
+        op.tri_grad_n(
+            base_l, base_c, mid_c, fuji_n, mtn_mid_c, mtn_c_mid, mtn_c_mid, body_mat,
+        );
+        op.tri_grad_n(
+            base_l, mid_c, mid_l, fuji_n, mtn_mid_c, mtn_c_mid, mtn_mid_c, body_mat,
+        );
+        op.tri_grad_n(
+            base_c, base_r, mid_r, fuji_n, mtn_c_mid, mtn_far_c, mtn_far_c, body_mat,
+        );
+        op.tri_grad_n(
+            base_c, mid_r, mid_c, fuji_n, mtn_c_mid, mtn_far_c, mtn_c_mid, body_mat,
+        );
 
         // Middle shoulder meeting snow edge seamlessly.
-        op.quad(mid_l, mid_c, snow_c_mid, snow_l, mtn_mid_c, body_mat);
-        op.quad(mid_c, mid_r, snow_r, snow_c_mid, mtn_far_c, body_mat);
-        op.tri(snow_l, snow_c_mid, snow_c_hi, mtn_mid_c, body_mat);
-        op.tri(snow_c_mid, snow_r, snow_c_lo, mtn_far_c, body_mat);
+        op.tri_grad_n(
+            mid_l, mid_c, snow_c_mid, fuji_n, mtn_mid_c, mtn_c_mid, mtn_c_mid, body_mat,
+        );
+        op.tri_grad_n(
+            mid_l, snow_c_mid, snow_l, fuji_n, mtn_mid_c, mtn_c_mid, mtn_mid_c, body_mat,
+        );
+        op.tri_grad_n(
+            mid_c, mid_r, snow_r, fuji_n, mtn_c_mid, mtn_far_c, mtn_far_c, body_mat,
+        );
+        op.tri_grad_n(
+            mid_c, snow_r, snow_c_mid, fuji_n, mtn_c_mid, mtn_far_c, mtn_c_mid, body_mat,
+        );
+        op.tri_grad_n(
+            snow_l,
+            snow_c_mid,
+            snow_c_hi,
+            fuji_n,
+            mtn_mid_c,
+            mtn_c_mid,
+            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.35),
+            body_mat,
+        );
+        op.tri_grad_n(
+            snow_c_mid,
+            snow_r,
+            snow_c_lo,
+            fuji_n,
+            mtn_c_mid,
+            mtn_far_c,
+            MeshWriter::lerp_col(mtn_mid_c, mtn_far_c, 0.65),
+            body_mat,
+        );
 
-        // Flush scalloped snow cap right onto the crater rim.
-        op.tri(snow_l, snow_c_hi, crater_l, snow_c, snow_mat);
-        op.tri(snow_c_hi, snow_c_mid, crater_c, snow_c, snow_mat);
-        op.tri(snow_c_hi, crater_c, crater_l, snow_c, snow_mat);
-        op.tri(snow_c_mid, snow_c_lo, crater_c, snow_shade_c, snow_mat);
-        op.tri(snow_c_lo, crater_r, crater_c, snow_shade_c, snow_mat);
-        op.tri(snow_c_lo, snow_r, crater_r, snow_shade_c, snow_mat);
+        // Flush scalloped snow cap with soft continuous shading across crater rim.
+        let s_hi_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.32);
+        let s_lo_col = MeshWriter::lerp_col(snow_c, snow_shade_c, 0.68);
+        op.tri_grad_n(
+            snow_l, snow_c_hi, crater_l, fuji_n, snow_c, s_hi_col, snow_c, snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_hi,
+            snow_c_mid,
+            crater_c,
+            fuji_n,
+            s_hi_col,
+            snow_c_mid_col,
+            snow_c_mid_col,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_hi,
+            crater_c,
+            crater_l,
+            fuji_n,
+            s_hi_col,
+            snow_c_mid_col,
+            snow_c,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_mid,
+            snow_c_lo,
+            crater_c,
+            fuji_n,
+            snow_c_mid_col,
+            s_lo_col,
+            snow_c_mid_col,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_lo,
+            crater_r,
+            crater_c,
+            fuji_n,
+            s_lo_col,
+            snow_shade_c,
+            snow_c_mid_col,
+            snow_mat,
+        );
+        op.tri_grad_n(
+            snow_c_lo,
+            snow_r,
+            crater_r,
+            fuji_n,
+            s_lo_col,
+            snow_shade_c,
+            snow_shade_c,
+            snow_mat,
+        );
     }
 
-    // Layered rolling misty mountain range (z = -14..-11.6).
+    // Layered rolling misty mountain range with smooth ukiyo-e ridge curves (z = -14..-11.6).
     let para_mid = snapshot.crane.x * 0.16;
-    let range_span = 11.0;
+    let range_span = 11.5;
     let r_start = ((x0 + para_mid) / range_span).floor() as i32 - 1;
     let r_end = ((x1 + para_mid) / range_span).ceil() as i32 + 1;
     for idx in r_start..=r_end {
         let bx = idx as f32 * range_span - para_mid;
-        let peak_h = 4.2 + ((idx.abs() * 37) % 11) as f32 * 0.34;
-        let z_peak = -12.6 - (idx.abs() % 3) as f32 * 0.85;
-        let center_x = bx + range_span * 0.5;
-        // Left & right facets for clear woodblock relief.
-        op.tri(
-            Vec3::new(bx - 3.6, -0.5, z_peak - 0.4),
-            Vec3::new(center_x, -0.5, z_peak + 0.8),
-            Vec3::new(center_x, peak_h, z_peak),
+        let peak_h = 4.3 + ((idx.abs() * 37) % 11) as f32 * 0.34;
+        let z_plane = -12.6 - (idx.abs() % 3) as f32 * 0.85;
+        let skew = 0.84 + ((idx.abs() * 17) % 5) as f32 * 0.08;
+        op.rolling_ridge(
+            bx - 3.8,
+            bx + range_span + 3.8,
+            -0.5,
+            z_plane,
+            peak_h + 0.5,
+            skew,
+            14,
             mtn_mid_c,
-            [0.10, 0.52, 0.0, 0.0],
-        );
-        op.tri(
-            Vec3::new(center_x, -0.5, z_peak + 0.8),
-            Vec3::new(bx + range_span + 3.6, -0.5, z_peak - 0.4),
-            Vec3::new(center_x, peak_h, z_peak),
             mtn_far_c,
             [0.10, 0.52, 0.0, 0.0],
         );
@@ -610,40 +893,46 @@ fn build_layer2_midground(
     let stone_c = op.col(pal.stone, 1.0);
     let window_c = op.col(pal.light, 1.0);
 
-    // Cedar hills & terraced slopes (z = -7.8..-5.8).
+    // Cedar hills & smooth terraced slopes kept cleanly behind pagodas/shrines (z = -9.6..-8.9).
+    let hill_shade_c = op.col(
+        [
+            pal.hillside[0] * 0.90,
+            pal.hillside[1] * 0.92,
+            pal.hillside[2] * 0.94,
+        ],
+        1.0,
+    );
     let para_hill = snapshot.crane.x * 0.34;
-    let hill_span = 9.5;
+    let hill_span = 9.8;
     let h_start = ((x0 + para_hill) / hill_span).floor() as i32 - 1;
     let h_end = ((x1 + para_hill) / hill_span).ceil() as i32 + 1;
     for idx in h_start..=h_end {
         let bx = idx as f32 * hill_span - para_hill;
-        let peak_h = 1.9 + ((idx.abs() * 23) % 8) as f32 * 0.32;
-        let cx = bx + hill_span * 0.5;
-        let z = -7.6 + (idx.abs() % 2) as f32 * 0.9;
-        op.tri(
-            Vec3::new(bx - 2.4, -0.3, z - 0.5),
-            Vec3::new(cx + 0.6, -0.3, z + 0.9),
-            Vec3::new(cx, peak_h, z),
+        let peak_h = 2.0 + ((idx.abs() * 23) % 8) as f32 * 0.30;
+        let z_plane = -9.6 + (idx.abs() % 2) as f32 * 0.65;
+        let skew = 0.82 + ((idx.abs() * 13) % 5) as f32 * 0.09;
+        op.rolling_ridge(
+            bx - 2.6,
+            bx + hill_span + 2.6,
+            -0.35,
+            z_plane,
+            peak_h + 0.35,
+            skew,
+            14,
             hill_c,
-            [0.0, 0.34, 0.0, 0.0],
-        );
-        op.tri(
-            Vec3::new(cx + 0.6, -0.3, z + 0.9),
-            Vec3::new(bx + hill_span + 2.4, -0.3, z - 0.5),
-            Vec3::new(cx, peak_h, z),
-            hill_c,
-            [0.0, 0.34, 0.0, 0.0],
+            hill_shade_c,
+            [0.0, 0.36, 0.0, 0.0],
         );
     }
 
-    // Tiered Japanese pagodas & shrine roofs perched along midground hills.
+    // Tiered Japanese pagodas & shrine roofs positioned cleanly in front of midground hills.
     let para_arch = snapshot.crane.x * 0.42;
     let arch_span = 18.0;
     let a_start = ((x0 + para_arch) / arch_span).floor() as i32 - 1;
     let a_end = ((x1 + para_arch) / arch_span).ceil() as i32 + 1;
     for idx in a_start..=a_end {
         let bx = idx as f32 * arch_span - para_arch;
-        let z = -6.2 - (idx.abs() % 2) as f32 * 0.9;
+        let z = -5.6 - (idx.abs() % 2) as f32 * 0.5;
         if idx % 2 == 0 {
             // Stone terrace foundation grounded down past pond level (never floating!).
             let y = 1.1;
@@ -910,39 +1199,94 @@ fn build_layer3_gameplay(
         }
     }
 
-    // 2. Onsen Hot Springs (3D stone/cedar basin + warm water + rising translucent steam puffs).
+    // Subtle soft mossy reflections beneath bamboo roots.
+    {
+        let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
+        for bamboo in &snapshot.bamboos {
+            if bamboo.x < vis_min_x - 2.0 || bamboo.x > vis_max_x + 2.0 {
+                continue;
+            }
+            let z = if bamboo.id % 2 == 0 { -0.55 } else { 0.48 };
+            let shimmer = (time_s * 1.4 + bamboo.id as f32 * 0.9).sin() * 0.05;
+            let refl_c = tr.col(pal.bamboo, 0.16);
+            let refl_fade = tr.col(pal.bamboo, 0.0);
+            tr.disc_xz(
+                Vec3::new(bamboo.x + shimmer, WATER_Y + 0.014, z + 0.85),
+                0.15,
+                1.05,
+                8,
+                refl_c,
+                refl_fade,
+                [0.45, 0.06, 0.0, 0.0],
+            );
+        }
+    }
+
+    // 2. Onsen Hot Springs (organic river-stone boulder ring + oval steaming pool).
     for onsen in &snapshot.onsens {
         let x0 = onsen.x;
         let x1 = onsen.x + onsen.width;
         if x1 < vis_min_x - 2.0 || x0 > vis_max_x + 2.0 {
             continue;
         }
+        let cx = (x0 + x1) * 0.5;
+        let rx = (onsen.width * 0.52).max(1.1);
+        let rz = 0.92;
         {
             let mut op = MeshWriter::new(&mut mesh.opaque, is_srgb);
             let stone_c = op.col(pal.stone, 1.0);
+            let stone_alt_c = op.col(
+                [
+                    pal.stone[0] * 0.88,
+                    pal.stone[1] * 0.89,
+                    pal.stone[2] * 0.92,
+                ],
+                1.0,
+            );
             let cedar_c = op.col(pal.cedar, 1.0);
             let pool_c = op.col(pal.light, 0.96);
 
-            // Outer stone rim wall & cedar lip framing the hot spring.
-            op.box_3d(
-                Vec3::new(x0 - 0.26, WATER_Y - 0.08, -1.05),
-                Vec3::new(x1 + 0.26, WATER_Y + 0.18, 1.05),
-                stone_c,
-                [0.0, 0.12, 0.0, 0.0],
-            );
-            op.box_3d(
-                Vec3::new(x0 - 0.18, WATER_Y + 0.14, -0.92),
-                Vec3::new(x1 + 0.18, WATER_Y + 0.24, 0.92),
+            // Oval cedar apron & warm steaming thermal pool inset.
+            op.disc_xz(
+                Vec3::new(cx, WATER_Y + 0.11, 0.0),
+                rx * 1.06,
+                rz * 1.06,
+                16,
+                cedar_c,
                 cedar_c,
                 [0.0, 0.12, 0.0, 0.0],
             );
-            // Warm sunlit thermal water surface inset.
-            op.box_3d(
-                Vec3::new(x0, WATER_Y + 0.16, -0.74),
-                Vec3::new(x1, WATER_Y + 0.25, 0.74),
+            op.disc_xz(
+                Vec3::new(cx, WATER_Y + 0.15, 0.0),
+                rx * 0.92,
+                rz * 0.88,
+                16,
+                pool_c,
                 pool_c,
                 [0.35, 0.08, 1.0, 0.0],
             );
+
+            // Organic ring of rounded river-stone boulders encircling the oval pool.
+            let count = 14usize;
+            for i in 0..count {
+                let ang =
+                    (i as f32 / count as f32) * std::f32::consts::TAU + (onsen.id as f32 * 0.31);
+                let jitter = ((i * 37 + onsen.id as usize * 13) % 7) as f32 / 6.0;
+                let px = cx + ang.cos() * (rx * (0.98 + jitter * 0.10));
+                let pz = ang.sin() * (rz * (0.98 + jitter * 0.10));
+                let brx = 0.24 + jitter * 0.12;
+                let bry = 0.20 + (1.0 - jitter) * 0.11;
+                let brz = 0.22 + jitter * 0.10;
+                let col = if i % 2 == 0 { stone_c } else { stone_alt_c };
+                op.boulder(
+                    Vec3::new(px, WATER_Y + 0.06, pz),
+                    brx,
+                    bry,
+                    brz,
+                    col,
+                    [0.0, 0.12, 0.0, 0.0],
+                );
+            }
         }
         {
             let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
@@ -985,19 +1329,25 @@ fn build_layer3_gameplay(
             let gap_top = gate.gap_center_y + gate.gap_half_height;
             let gap_bottom = gate.gap_center_y - gate.gap_half_height;
 
-            // Twin depth-separated vermilion pillars forming a true 3D gate arch.
+            // Twin 12-sided tapered cylindrical vermilion pillars forming an authentic 3D Torii arch.
             if gap_bottom > WATER_Y {
                 for z in [z_back, z_front] {
-                    // Stone base plinth (*kamebara*).
-                    op.box_3d(
-                        Vec3::new(gate.x - hw * 1.15, WATER_Y, z - 0.24),
-                        Vec3::new(gate.x + hw * 1.15, WATER_Y + 0.36, z + 0.24),
+                    // Rounded stone base plinth (*kamebara*).
+                    op.prism_segment(
+                        Vec3::new(gate.x, WATER_Y - 0.04, z),
+                        Vec3::new(gate.x, WATER_Y + 0.38, z),
+                        hw * 1.18,
+                        hw * 1.02,
+                        12,
                         stone_c,
-                        [0.0, 0.12, 0.0, 0.0],
+                        [0.0, 0.14, 0.0, 0.0],
                     );
-                    op.box_3d(
-                        Vec3::new(gate.x - hw * 0.86, WATER_Y + 0.34, z - 0.18),
-                        Vec3::new(gate.x + hw * 0.86, gap_bottom, z + 0.18),
+                    op.prism_segment(
+                        Vec3::new(gate.x, WATER_Y + 0.34, z),
+                        Vec3::new(gate.x, gap_bottom, z),
+                        hw * 0.90,
+                        hw * 0.78,
+                        12,
                         torii_c,
                         [0.0, 0.12, 0.0, 0.0],
                     );
@@ -1018,13 +1368,15 @@ fn build_layer3_gameplay(
             }
 
             if gap_top < CEILING_Y {
-                // Upper frame: twin vermilion pillars rising cleanly to an overhanging top kasagi crown,
-                // with a slim nuki tie beam & dark accent marking the exact upper hitbox edge at `gap_top`.
+                // Upper frame: twin 12-sided tapered pillars rising to a gracefully curved upturned kasagi.
                 let beam_top_y = (CEILING_Y + 0.35).max(gap_top + 1.05);
                 for z in [z_back, z_front] {
-                    op.box_3d(
-                        Vec3::new(gate.x - hw * 0.86, gap_top + 0.16, z - 0.18),
-                        Vec3::new(gate.x + hw * 0.86, beam_top_y, z + 0.18),
+                    op.prism_segment(
+                        Vec3::new(gate.x, gap_top + 0.16, z),
+                        Vec3::new(gate.x, beam_top_y - 0.12, z),
+                        hw * 0.84,
+                        hw * 0.74,
+                        12,
                         torii_c,
                         [0.0, 0.12, 0.0, 0.0],
                     );
@@ -1042,27 +1394,107 @@ fn build_layer3_gameplay(
                     cap_c,
                     [0.0, 0.12, 0.0, 0.0],
                 );
-                // Small central plaque (*gakuzuka*) nestled inside the upper frame.
-                if beam_top_y - gap_top > 0.72 {
-                    op.box_3d(
-                        Vec3::new(gate.x - 0.14, gap_top + 0.22, -0.20),
-                        Vec3::new(gate.x + 0.14, gap_top + 0.68, 0.20),
-                        cap_c,
-                        [0.0, 0.12, 0.0, 0.0],
+                // Gracefully curved upturned multi-segment *kasagi* & dark *shimaki* cap.
+                let segs = 7usize;
+                let span_z = (z_front + 0.82) - (z_back - 0.82);
+                let z0 = z_back - 0.82;
+                let hw_k = hw + 0.44;
+                for s in 0..segs {
+                    let t0 = s as f32 / segs as f32;
+                    let t1 = (s + 1) as f32 / segs as f32;
+                    let u0 = t0 * 2.0 - 1.0;
+                    let u1 = t1 * 2.0 - 1.0;
+                    let lift0 = u0 * u0 * 0.28;
+                    let lift1 = u1 * u1 * 0.28;
+                    let za = z0 + span_z * t0;
+                    let zb = z0 + span_z * t1;
+                    let ya = beam_top_y - 0.18 + lift0;
+                    let yb = beam_top_y - 0.18 + lift1;
+                    let xm0 = gate.x - hw_k;
+                    let xm1 = gate.x + hw_k;
+                    let h_beam = 0.24;
+                    let h_cap = 0.14;
+
+                    // Vermilion kasagi segment (front, back, bottom, sides).
+                    let a00 = Vec3::new(xm0, ya, za);
+                    let a10 = Vec3::new(xm1, ya, za);
+                    let a11 = Vec3::new(xm1, ya + h_beam, za);
+                    let a01 = Vec3::new(xm0, ya + h_beam, za);
+                    let b00 = Vec3::new(xm0, yb, zb);
+                    let b10 = Vec3::new(xm1, yb, zb);
+                    let b11 = Vec3::new(xm1, yb + h_beam, zb);
+                    let b01 = Vec3::new(xm0, yb + h_beam, zb);
+                    op.quad(a00, b00, b01, a01, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                    op.quad(b10, a10, a11, b11, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                    op.quad(a00, a10, b10, b00, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                    if s == 0 {
+                        op.quad(a10, a00, a01, a11, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                    }
+                    if s + 1 == segs {
+                        op.quad(b00, b10, b11, b01, torii_c, [0.0, 0.12, 0.0, 0.0]);
+                    }
+
+                    // Dark curved shimaki crown resting seamlessly on top.
+                    let c_pad = 0.06;
+                    let c00 = Vec3::new(xm0 - c_pad, ya + h_beam, za);
+                    let c10 = Vec3::new(xm1 + c_pad, ya + h_beam, za);
+                    let c11 = Vec3::new(xm1 + c_pad, ya + h_beam + h_cap, za);
+                    let c01 = Vec3::new(xm0 - c_pad, ya + h_beam + h_cap, za);
+                    let d00 = Vec3::new(xm0 - c_pad, yb + h_beam, zb);
+                    let d10 = Vec3::new(xm1 + c_pad, yb + h_beam, zb);
+                    let d11 = Vec3::new(xm1 + c_pad, yb + h_beam + h_cap, zb);
+                    let d01 = Vec3::new(xm0 - c_pad, yb + h_beam + h_cap, zb);
+                    op.quad(c00, d00, d01, c01, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                    op.quad(d10, c10, c11, d11, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                    op.quad(c01, d01, d11, c11, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                    if s == 0 {
+                        op.quad(c10, c00, c01, c11, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                    }
+                    if s + 1 == segs {
+                        op.quad(d00, d10, d11, d01, cap_c, [0.0, 0.12, 0.0, 0.0]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle waterline contact foam collars & inverted pond reflections beneath Torii gates.
+    {
+        let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
+        let z_front = 0.85;
+        let z_back = -0.85;
+        let hw = GATE_PILLAR_HALF_W;
+        for gate in &snapshot.gates {
+            if gate.x < vis_min_x - 2.5 || gate.x > vis_max_x + 2.5 {
+                continue;
+            }
+            let gap_bottom = gate.gap_center_y - gate.gap_half_height;
+            let shimmer = (time_s * 1.6 + gate.id as f32 * 0.7).sin() * 0.04;
+            if gap_bottom > WATER_Y {
+                let foam_c = tr.col(pal.water_foam, 0.28);
+                for z in [z_back, z_front] {
+                    tr.ring_xz(
+                        Vec3::new(gate.x, WATER_Y + 0.022, z),
+                        hw * 1.06,
+                        hw * 1.56,
+                        14,
+                        foam_c,
+                        [0.55, 0.08, 0.0, 0.0],
                     );
                 }
-                // Right-side-up signature overhanging *kasagi* & dark *shimaki* cap crowning the top.
-                op.box_3d(
-                    Vec3::new(gate.x - hw - 0.42, beam_top_y - 0.22, z_back - 0.62),
-                    Vec3::new(gate.x + hw + 0.42, beam_top_y + 0.06, z_front + 0.62),
-                    torii_c,
-                    [0.0, 0.12, 0.0, 0.0],
-                );
-                op.box_3d(
-                    Vec3::new(gate.x - hw - 0.48, beam_top_y + 0.02, z_back - 0.72),
-                    Vec3::new(gate.x + hw + 0.48, beam_top_y + 0.18, z_front + 0.72),
-                    cap_c,
-                    [0.0, 0.12, 0.0, 0.0],
+            }
+            // Soft inverted vermilion Torii reflection shimmering on the pond surface.
+            let refl_in = tr.col(pal.torii, 0.18);
+            let refl_out = tr.col(pal.torii, 0.0);
+            for z in [z_back, z_front] {
+                tr.disc_xz(
+                    Vec3::new(gate.x + shimmer, WATER_Y + 0.015, z + 1.05),
+                    hw * 1.35,
+                    1.45,
+                    10,
+                    refl_in,
+                    refl_out,
+                    [0.5, 0.06, 0.0, 0.0],
                 );
             }
         }
@@ -1186,7 +1618,8 @@ fn build_layer3_gameplay(
             );
         }
 
-        // Translucent warm amber halo (restrained soft glow, stronger at Sunset/Night).
+        // Translucent warm amber halo (restrained soft glow, stronger at Sunset/Night)
+        // plus soft shimmering amber reflection on the pond surface below.
         let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
         let halo_r = LANTERN_RADIUS * (2.6 + pal.night_factor * 1.4);
         let halo_in = tr.col(pal.light, pal.lantern_glow * 0.48);
@@ -1199,6 +1632,17 @@ fn build_layer3_gameplay(
             halo_in,
             halo_out,
             [1.0, 0.0, 0.0, 0.0],
+        );
+        let shimmer = (time_s * 2.2 + lantern.id as f32 * 1.3).sin() * 0.07;
+        let refl_alpha = 0.15 + pal.lantern_glow * 0.06;
+        tr.disc_xz(
+            Vec3::new(center.x + shimmer, WATER_Y + 0.017, 0.85),
+            LANTERN_RADIUS * 1.9,
+            1.35,
+            12,
+            tr.col(pal.lantern_body, refl_alpha),
+            tr.col(pal.lantern_body, 0.0),
+            [0.95, 0.04, 0.0, 0.0],
         );
     }
 
@@ -1491,31 +1935,93 @@ fn build_layer5_foreground(
     is_srgb: bool,
     mesh: &mut SceneMesh,
 ) {
-    let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
-
-    // Soft translucent pine reeds framing the lower pond edge (kept far from top HUD controls).
-    let pine_c = tr.col(pal.pine_fg, 0.34);
+    // Grounded foreground mossy river-stone clusters with slender opaque swaying reeds
+    // resting directly at WATER_Y (never hovering as translucent ovals in mid-pond).
     let bough_span = 22.0;
     let b_start = ((vis_min_x) / bough_span).floor() as i32 - 1;
     let b_end = ((vis_max_x) / bough_span).ceil() as i32 + 1;
+    {
+        let mut op = MeshWriter::new(&mut mesh.opaque, is_srgb);
+        let stone_c = op.col(pal.stone, 1.0);
+        let stone_dark_c = op.col(
+            [
+                pal.stone[0] * 0.86,
+                pal.stone[1] * 0.88,
+                pal.stone[2] * 0.90,
+            ],
+            1.0,
+        );
+        let reed_c = op.col(pal.pine_fg, 1.0);
+        let reed_tip_c = op.col(pal.bamboo_leaf, 1.0);
+
+        for idx in b_start..=b_end {
+            let bx = idx as f32 * bough_span + 6.0;
+            let z = 2.65;
+            let sway = (time_s * 1.15 + idx as f32 * 0.9).sin() * 0.12;
+
+            // Low grounded river-stone pair sitting squarely on the pond surface.
+            op.boulder(
+                Vec3::new(bx, WATER_Y + 0.02, z),
+                0.56,
+                0.24,
+                0.38,
+                stone_c,
+                [0.0, 0.08, 0.0, 0.0],
+            );
+            op.boulder(
+                Vec3::new(bx + 0.52, WATER_Y + 0.01, z + 0.14),
+                0.34,
+                0.16,
+                0.26,
+                stone_dark_c,
+                [0.0, 0.08, 0.0, 0.0],
+            );
+
+            // Graceful slender opaque reed blades rising organically from the stone cluster.
+            let blades: [(f32, f32, f32, f32); 5] = [
+                (-0.24, 0.92, -0.18, 0.08),
+                (-0.08, 1.26, -0.05, 0.05),
+                (0.06, 1.12, 0.09, -0.04),
+                (0.22, 0.86, 0.18, 0.06),
+                (0.46, 0.72, 0.24, 0.12),
+            ];
+            for (ox, h, lean, oz) in blades {
+                let root = Vec3::new(bx + ox, WATER_Y + 0.06, z + oz);
+                let tip = Vec3::new(bx + ox + lean + sway * h * 0.65, WATER_Y + h, z + oz);
+                let mid = root.lerp(tip, 0.52).add(Vec3::new(sway * 0.18, 0.0, 0.0));
+                let w0 = Vec3::new(0.048, 0.0, 0.0);
+                let w1 = Vec3::new(0.028, 0.0, 0.0);
+                op.quad(
+                    root.sub(w0),
+                    root.add(w0),
+                    mid.add(w1),
+                    mid.sub(w1),
+                    reed_c,
+                    [0.04, 0.08, 0.0, 0.0],
+                );
+                op.tri(
+                    mid.sub(w1),
+                    mid.add(w1),
+                    tip,
+                    reed_tip_c,
+                    [0.04, 0.08, 0.0, 0.0],
+                );
+            }
+        }
+    }
+
+    let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
+    let foam_c = tr.col(pal.water_foam, 0.24);
     for idx in b_start..=b_end {
         let bx = idx as f32 * bough_span + 6.0;
-        let sway = (time_s * 1.1 + idx as f32 * 0.9).sin() * 0.14;
-        // Graceful low foreground pine cluster brushing the bottom border (z = +3.1).
-        let root = Vec3::new(bx, -0.45, 3.1);
-        tr.tri(
-            root.add(Vec3::new(-1.35, -0.20, 0.0)),
-            root.add(Vec3::new(1.35, -0.20, 0.0)),
-            root.add(Vec3::new(sway, 1.05, 0.08)),
-            pine_c,
-            [0.05, 0.0, 0.0, 0.0],
-        );
-        tr.tri(
-            root.add(Vec3::new(-0.85, -0.15, 0.12)),
-            root.add(Vec3::new(0.95, -0.15, 0.12)),
-            root.add(Vec3::new(0.45 + sway, 0.88, 0.20)),
-            pine_c,
-            [0.05, 0.0, 0.0, 0.0],
+        let z = 2.65;
+        tr.ring_xz(
+            Vec3::new(bx + 0.14, WATER_Y + 0.018, z + 0.04),
+            0.52,
+            0.78,
+            14,
+            foam_c,
+            [0.55, 0.06, 0.0, 0.0],
         );
     }
 

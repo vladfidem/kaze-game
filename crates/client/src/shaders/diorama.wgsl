@@ -51,16 +51,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let n = in.normal / n_len;
     let sun_dir = scene.sun_dir_time.xyz;
 
-    // Faceted directional sun lighting + warm hemisphere ambient.
-    let ndotl = max(dot(n, sun_dir), 0.0);
+    // Warm half-Lambert wrapped diffuse blended with crisp origami fold accent + hemisphere ambient.
+    let ndl_raw = dot(n, sun_dir);
+    let half_lambert = ndl_raw * 0.5 + 0.5;
+    let wrapped = half_lambert * half_lambert;
+    let crisp = max(ndl_raw, 0.0);
+    let diff = mix(wrapped, crisp, 0.34);
     let hemi = n.y * 0.5 + 0.5;
     let ambient = mix(scene.ambient_ground_fog.rgb, scene.ambient_sky_night.rgb, hemi);
     let night_factor = scene.ambient_sky_night.w;
 
     // Keep daylight crisp and warm; gently deepen shadow contrast at sunset/night.
-    let amb_strength = mix(0.68, 0.56, night_factor);
-    let sun_strength = mix(0.46, 0.28, night_factor);
-    let lit = ambient * amb_strength + scene.sun_color_wet.rgb * (ndotl * sun_strength);
+    let amb_strength = mix(0.62, 0.50, night_factor);
+    let sun_strength = mix(0.52, 0.34, night_factor);
+    let lit = ambient * amb_strength + scene.sun_color_wet.rgb * (diff * sun_strength);
 
     var rgb = in.color.rgb * lit;
 
@@ -77,9 +81,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Soft emissive override (sky gradient, lanterns, fireflies, sun glow).
     rgb = mix(rgb, in.color.rgb, clamp(emissive, 0.0, 1.0));
 
-    // Gentle atmospheric horizon fog by depth layer.
+    // Gentle atmospheric horizon fog + height-based valley mist so bases melt naturally.
     let dist_z = max(-in.world_pos.z, 0.0);
-    let fog_amount = clamp((dist_z / 24.0) * fog_weight * scene.ambient_ground_fog.w, 0.0, 0.82);
+    let depth_fog = clamp((dist_z / 24.0) * fog_weight * scene.ambient_ground_fog.w, 0.0, 0.82);
+    let height_mist = exp(-max(in.world_pos.y, 0.0) * 0.58)
+        * clamp(fog_weight * 1.45, 0.0, 0.76)
+        * (1.0 - is_water)
+        * (0.24 + clamp(dist_z / 18.0, 0.0, 0.52));
+    let fog_amount = clamp(max(depth_fog, height_mist), 0.0, 0.84);
     rgb = mix(rgb, scene.fog_color_unused.rgb, fog_amount);
 
     return vec4<f32>(rgb, in.color.a);

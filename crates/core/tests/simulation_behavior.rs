@@ -704,3 +704,74 @@ fn replay_log_roundtrip_and_bit_exact_determinism() {
     truncated.pop();
     assert!(ReplayLog::decode_bytes(&truncated).is_err());
 }
+
+#[test]
+fn flapping_out_of_dive_smooths_pitch_lifts_cleanly_and_replays_bit_exact() {
+    let seed = 777;
+    let mut sim = Simulation::new(seed, GameMode::Zen);
+
+    // Dive steeply downward to establish negative pitch and velocity.
+    for _ in 0..35 {
+        sim.step(InputState {
+            pressed: true,
+            flap_triggered: false,
+        });
+    }
+    let before = sim.snapshot().crane;
+    assert!(
+        before.pitch < -0.5,
+        "expected nose-down dive pitch before recovery, got {}",
+        before.pitch
+    );
+
+    // Release dive and flap cleanly out of descent; verify smooth per-tick pitch change.
+    let mut prev_pitch = before.pitch;
+    let mut max_delta_pitch = 0.0_f32;
+    let mut vy_tick_1 = 0.0_f32;
+    for t in 0..24 {
+        let flap = t == 0;
+        sim.step(InputState {
+            pressed: false,
+            flap_triggered: flap,
+        });
+        let c = sim.snapshot().crane;
+        if t == 0 {
+            vy_tick_1 = c.vy;
+        }
+        let delta = (c.pitch - prev_pitch).abs();
+        max_delta_pitch = max_delta_pitch.max(delta);
+        assert!(
+            delta < 0.16,
+            "tick {t}: expected smooth pitch transition (|delta_pitch| < 0.16), got {delta} (prev={prev_pitch}, curr={})",
+            c.pitch
+        );
+        prev_pitch = c.pitch;
+    }
+
+    let after = sim.snapshot().crane;
+    assert!(
+        after.y > before.y,
+        "buoyant flap takeoff should lift crane above dive low point (before={}, after={})",
+        before.y,
+        after.y
+    );
+    assert!(
+        vy_tick_1 > before.vy,
+        "flap should deliver crisp immediate upward lift on tick 1"
+    );
+    assert!(
+        max_delta_pitch > 0.05 && max_delta_pitch < 0.16,
+        "pitch should animate responsively without snapping (max_delta_pitch={max_delta_pitch})"
+    );
+
+    // Verify replay determinism matches bit-for-bit via the public replay verifier.
+    let expected = sim.snapshot();
+    let encoded = sim.replay_log().encode_bytes();
+    let decoded = ReplayLog::decode_bytes(&encoded).expect("replay should decode");
+    let summary = replay::verify(seed, GameMode::Zen, &decoded);
+    assert_eq!(summary.tick, expected.tick);
+    assert_eq!(summary.crane_x.to_bits(), expected.crane.x.to_bits());
+    assert_eq!(summary.crane_y.to_bits(), expected.crane.y.to_bits());
+    assert_eq!(summary.crane_vx.to_bits(), expected.crane.vx.to_bits());
+    assert_eq!(summary.crane_vy.to_bits(), expected.crane.vy.to_bits());
+}

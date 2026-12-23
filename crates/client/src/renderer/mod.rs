@@ -65,6 +65,9 @@ struct Renderer {
     opaque_capacity: usize,
     translucent_vertex_buf: wgpu::Buffer,
     translucent_capacity: usize,
+    sample_count: u32,
+    msaa_color_texture: Option<wgpu::Texture>,
+    msaa_color_view: Option<wgpu::TextureView>,
     depth_texture: Option<wgpu::Texture>,
     depth_view: Option<wgpu::TextureView>,
     mesh_scratch: SceneMesh,
@@ -133,10 +136,87 @@ fn create_vertex_buffer(device: &wgpu::Device, label: &str, capacity: usize) -> 
     })
 }
 
+pub fn choose_sample_count(adapter: &wgpu::Adapter, format: wgpu::TextureFormat) -> u32 {
+    let color_flags = adapter.get_texture_format_features(format).flags;
+    let depth_flags = adapter.get_texture_format_features(DEPTH_FORMAT).flags;
+    let supports_4x = color_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+        && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+    if supports_4x {
+        4
+    } else {
+        1
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Interpolates dynamic world entities smoothly between consecutive simulation ticks
+/// for jitter-free presentation across 60/120/144Hz monitors.
+fn interpolate_snapshot(prev: &WorldSnapshot, curr: &WorldSnapshot, alpha: f32) -> WorldSnapshot {
+    let t = alpha.clamp(0.0, 1.0);
+    if prev.mode != curr.mode
+        || curr.tick <= prev.tick
+        || (curr.crane.x - prev.crane.x).abs() > 4.0
+        || t >= 1.0
+    {
+        return curr.clone();
+    }
+
+    let mut out = curr.clone();
+    out.crane.x = lerp(prev.crane.x, curr.crane.x, t);
+    out.crane.y = lerp(prev.crane.y, curr.crane.y, t);
+    out.crane.pitch = lerp(prev.crane.pitch, curr.crane.pitch, t);
+    out.crane.wing_angle = lerp(prev.crane.wing_angle, curr.crane.wing_angle, t);
+
+    for lantern in &mut out.lanterns {
+        if let Some(p) = prev.lanterns.iter().find(|l| l.id == lantern.id) {
+            lantern.angle = lerp(p.angle, lantern.angle, t);
+            lantern.x = lerp(p.x, lantern.x, t);
+            lantern.y = lerp(p.y, lantern.y, t);
+        }
+    }
+
+    for bamboo in &mut out.bamboos {
+        if let Some(p) = prev.bamboos.iter().find(|b| b.id == bamboo.id) {
+            bamboo.sway_angle = lerp(p.sway_angle, bamboo.sway_angle, t);
+        }
+    }
+
+    out
+}
+
+fn create_msaa_color_target(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kaze-msaa-color-texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
 fn create_depth_target(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+    sample_count: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("kaze-depth-texture"),
@@ -146,7 +226,7 @@ fn create_depth_target(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -226,13 +306,20 @@ impl Renderer {
             desired_maximum_frame_latency: 2,
         };
 
+        let sample_count = choose_sample_count(&adapter, format);
         let configured = width > 0 && height > 0;
-        let (depth_texture, depth_view) = if configured {
+        let (msaa_color_texture, msaa_color_view, depth_texture, depth_view) = if configured {
             surface.configure(&device, &config);
-            let (tex, view) = create_depth_target(&device, width, height);
-            (Some(tex), Some(view))
+            let (d_tex, d_view) = create_depth_target(&device, width, height, sample_count);
+            if sample_count > 1 {
+                let (m_tex, m_view) =
+                    create_msaa_color_target(&device, format, width, height, sample_count);
+                (Some(m_tex), Some(m_view), Some(d_tex), Some(d_view))
+            } else {
+                (None, None, Some(d_tex), Some(d_view))
+            }
         } else {
-            (None, None)
+            (None, None, None, None)
         };
 
         // --- Diorama 3D pipelines (opaque + translucent) ---
@@ -312,7 +399,11 @@ impl Renderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
             cache: None,
         });
@@ -352,7 +443,11 @@ impl Renderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
             cache: None,
         });
@@ -443,7 +538,7 @@ impl Renderer {
         let is_srgb = format.is_srgb();
 
         log::info!(
-            "wgpu diorama ready: {format:?} (srgb={is_srgb}), {width}x{height}, configured={configured}"
+            "wgpu diorama ready: {format:?} (srgb={is_srgb}), msaa={sample_count}x, {width}x{height}, configured={configured}"
         );
 
         Ok(Self {
@@ -462,6 +557,9 @@ impl Renderer {
             opaque_capacity: INITIAL_VERTEX_CAPACITY,
             translucent_vertex_buf,
             translucent_capacity: INITIAL_VERTEX_CAPACITY,
+            sample_count,
+            msaa_color_texture,
+            msaa_color_view,
             depth_texture,
             depth_view,
             mesh_scratch: SceneMesh::default(),
@@ -533,6 +631,8 @@ impl Renderer {
         if width == 0 || height == 0 {
             self.config.width = width;
             self.config.height = height;
+            self.msaa_color_texture = None;
+            self.msaa_color_view = None;
             self.depth_texture = None;
             self.depth_view = None;
             self.configured = false;
@@ -541,9 +641,23 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        let (tex, view) = create_depth_target(&self.device, width, height);
-        self.depth_texture = Some(tex);
-        self.depth_view = Some(view);
+        let (d_tex, d_view) = create_depth_target(&self.device, width, height, self.sample_count);
+        self.depth_texture = Some(d_tex);
+        self.depth_view = Some(d_view);
+        if self.sample_count > 1 {
+            let (m_tex, m_view) = create_msaa_color_target(
+                &self.device,
+                self.config.format,
+                width,
+                height,
+                self.sample_count,
+            );
+            self.msaa_color_texture = Some(m_tex);
+            self.msaa_color_view = Some(m_view);
+        } else {
+            self.msaa_color_texture = None;
+            self.msaa_color_view = None;
+        }
         self.configured = true;
     }
 
@@ -551,6 +665,8 @@ impl Renderer {
         if self.config.width > 0 && self.config.height > 0 {
             self.resize(self.config.width, self.config.height);
         } else {
+            self.msaa_color_texture = None;
+            self.msaa_color_view = None;
             self.depth_texture = None;
             self.depth_view = None;
             self.configured = false;
@@ -664,16 +780,20 @@ impl Renderer {
             });
 
         let clear_color = pal.clear_color(self.is_srgb);
-        // Pass 1: 3D Diorama (opaque depth-write, then translucent depth-test only).
+        // Pass 1: 3D Diorama (MSAA render target resolved into surface view when 4x MSAA is enabled).
         {
+            let (pass_view, resolve_target, store_op) = match self.msaa_color_view.as_ref() {
+                Some(msaa_view) => (msaa_view, Some(&color_view), wgpu::StoreOp::Discard),
+                None => (&color_view, None, wgpu::StoreOp::Store),
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kaze-diorama-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    resolve_target: None,
+                    view: pass_view,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
+                        store: store_op,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -773,6 +893,7 @@ struct App {
     hud: Option<HudHandle>,
     initializing: bool,
     sim: Simulation,
+    prev_snapshot: WorldSnapshot,
     fx: VisualEffects,
     audio: AudioEngine,
     frame_events: Vec<SimEvent>,
@@ -797,8 +918,9 @@ impl App {
         let mode = GameMode::Classic;
         let seed = DEFAULT_SEED;
         let sim = Simulation::new(seed, mode);
+        let prev_snapshot = sim.snapshot();
         let mut fx = VisualEffects::new(reduced_motion);
-        fx.reset(&sim.snapshot());
+        fx.reset(&prev_snapshot);
 
         Self {
             proxy,
@@ -807,6 +929,7 @@ impl App {
             hud: None,
             initializing: false,
             sim,
+            prev_snapshot,
             fx,
             audio: AudioEngine::new(),
             frame_events: Vec::with_capacity(16),
@@ -825,7 +948,9 @@ impl App {
         self.mode = mode;
         self.seed = self.seed.wrapping_add(1);
         self.sim.reset(self.seed, self.mode);
-        self.fx.reset(&self.sim.snapshot());
+        let snap = self.sim.snapshot();
+        self.prev_snapshot = snap.clone();
+        self.fx.reset(&snap);
         self.paused = false;
         self.audio.set_paused(false);
         self.input.reset();
@@ -1101,6 +1226,7 @@ impl ApplicationHandler<AppEvent> for App {
                 let ticks = self.stepper.tick_at(now_ms / 1000.0);
                 if !self.paused {
                     for _ in 0..ticks {
+                        self.prev_snapshot = self.sim.snapshot();
                         let input = self.input.next_input(now_ms);
                         let evs = self.sim.step(input);
                         self.frame_events.extend(evs);
@@ -1114,8 +1240,14 @@ impl ApplicationHandler<AppEvent> for App {
                 self.audio
                     .update(&snapshot, &self.frame_events, self.paused);
 
+                let render_snapshot = if self.paused || !snapshot.active {
+                    snapshot.clone()
+                } else {
+                    interpolate_snapshot(&self.prev_snapshot, &snapshot, self.stepper.alpha())
+                };
+
                 if let Some(renderer) = &mut self.renderer {
-                    match renderer.render(&snapshot, &self.fx) {
+                    match renderer.render(&render_snapshot, &self.fx) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(window) = &self.window {
@@ -1205,6 +1337,37 @@ mod tests {
         assert_eq!(
             resolved_capable.max_texture_dimension_2d,
             capable.max_texture_dimension_2d
+        );
+    }
+
+    #[test]
+    fn interpolate_snapshot_blends_crane_lantern_and_bamboo_by_id() {
+        let mut sim = Simulation::new(42, GameMode::Zen);
+        sim.step(kaze_core::InputState::default());
+        let prev = sim.snapshot();
+        sim.step(kaze_core::InputState {
+            pressed: false,
+            flap_triggered: true,
+        });
+        let curr = sim.snapshot();
+
+        let mid = interpolate_snapshot(&prev, &curr, 0.5);
+        assert!(mid.crane.x > prev.crane.x && mid.crane.x < curr.crane.x);
+        let expected_y = (prev.crane.y + curr.crane.y) * 0.5;
+        assert!((mid.crane.y - expected_y).abs() < 1e-5);
+        let expected_pitch = (prev.crane.pitch + curr.crane.pitch) * 0.5;
+        assert!((mid.crane.pitch - expected_pitch).abs() < 1e-5);
+        let expected_wing = (prev.crane.wing_angle + curr.crane.wing_angle) * 0.5;
+        assert!((mid.crane.wing_angle - expected_wing).abs() < 1e-5);
+
+        // Endpoints match cleanly.
+        assert_eq!(
+            interpolate_snapshot(&prev, &curr, 0.0).crane.x,
+            prev.crane.x
+        );
+        assert_eq!(
+            interpolate_snapshot(&prev, &curr, 1.0).crane.x,
+            curr.crane.x
         );
     }
 }

@@ -33,6 +33,17 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+fn smooth_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 fn srgb_to_linear_vec3(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow(max((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4));
@@ -45,16 +56,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let night_factor = post.params.y;
     let is_srgb = post.params.z;
 
-    // Multi-frequency handmade washi paper grain (horizontal + vertical fibers + speck).
-    let fiber_h = sin(frag.y * 0.37 + hash21(floor(vec2<f32>(frag.x * 0.04, frag.y * 0.5))) * 6.283);
-    let fiber_v = sin(frag.x * 0.29 + hash21(floor(vec2<f32>(frag.x * 0.5, frag.y * 0.05))) * 6.283);
-    let speck = hash21(floor(frag * 0.75)) * 2.0 - 1.0;
-    let grain = fiber_h * 0.28 + fiber_v * 0.18 + speck * 0.54;
+    // Silky smooth bilinear washi mottling + delicate 1px organic laid-paper fiber streaks.
+    let mottle = smooth_noise(frag * 0.11) * 0.56
+        + smooth_noise(frag * 0.27 + vec2<f32>(19.7, 7.3)) * 0.30
+        + smooth_noise(frag * 0.55 + vec2<f32>(43.1, 29.4)) * 0.14;
+    let fiber_h = smooth_noise(vec2<f32>(frag.x * 0.028, frag.y * 0.85)) * 2.0 - 1.0;
+    let fiber_v = smooth_noise(vec2<f32>(frag.x * 0.78 + 31.2, frag.y * 0.032 + 11.4)) * 2.0 - 1.0;
+    let grain = (mottle - 0.5) * 1.15 + fiber_h * 0.34 + fiber_v * 0.22;
 
-    // Subtle warm/dark ink tone shifts for tactile paper print feel (~3-4% alpha).
-    let grain_light = step(0.0, grain);
+    // Delicate warm/dark ink tone shifts for tactile handmade washi feel (~2.5-3.2% alpha).
+    let grain_light = smoothstep(-0.2, 0.2, grain);
     var paper_rgb = mix(vec3<f32>(0.24, 0.20, 0.16), vec3<f32>(0.99, 0.97, 0.93), grain_light);
-    let grain_alpha = abs(grain) * mix(0.042, 0.032, night_factor);
+    let grain_alpha = clamp(abs(grain), 0.0, 1.0) * mix(0.032, 0.025, night_factor);
 
     // Gentle warm corner vignette (never heavy or dark).
     let centered = (in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.15, 1.05);
