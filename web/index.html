@@ -7,7 +7,12 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
     <meta name="theme-color" content="#F4EDE1" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="KAZE" />
     <meta name="kaze-api-url" content="" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link data-trunk rel="copy-file" href="manifest.webmanifest" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -19,6 +24,7 @@
       rel="rust"
       href="../crates/client/Cargo.toml"
       data-bin="kaze-client"
+      data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext"
     />
     <link data-trunk rel="css" href="styles.css" />
   </head>
@@ -37,6 +43,7 @@
       data-active="true"
       data-crane-y="5.200"
       data-crane-vx="5.200"
+      data-speed="5.200"
       data-wetness="0.000"
       data-diving="false"
       data-paused="false"
@@ -44,6 +51,7 @@
       data-muted="false"
       data-audio-unlocked="false"
       data-reduced-motion="false"
+      data-haptics-enabled="true"
       data-player-name=""
       data-all-time-best="0"
       data-daily-best="0"
@@ -53,42 +61,65 @@
         <div class="hud-left">
           <div class="hud-score-row">
             <span id="hud-score" class="hud-score">0</span>
-            <span id="hud-mode-tag" class="hud-mode-tag">Classic</span>
+            <div id="hud-streak-wrap" class="hud-streak" hidden>
+              <span id="hud-streak-label">Streak</span>
+              <span id="hud-streak-val" class="hud-num">0</span>
+            </div>
           </div>
-          <div id="hud-streak-wrap" class="hud-streak" hidden>
-            <span id="hud-streak-label">Streak</span>
-            <span id="hud-streak-val" class="hud-num">0</span>
+
+          <div id="hud-speed-wrap" class="hud-meter hud-speed">
+            <span id="hud-speed-label" class="hud-meter-label">Speed</span>
+            <span id="hud-speed-val" class="hud-speed-val hud-num">5.2</span>
+            <div class="hud-flow-track">
+              <div
+                id="hud-speed-fill"
+                class="hud-flow-fill hud-speed-fill"
+                data-fast="false"
+                style="width: 38%"
+              ></div>
+            </div>
           </div>
-          <div class="hud-wetness">
-            <span id="hud-wetness-label" class="hud-wetness-label">Wetness</span>
-            <div class="hud-wetness-track">
-              <div id="hud-wetness-fill" class="hud-wetness-fill" style="width: 0%"></div>
+
+          <div id="hud-wetness-wrap" class="hud-meter hud-wetness" hidden>
+            <span id="hud-wetness-label" class="hud-meter-label">Wetness</span>
+            <div class="hud-flow-track">
+              <div id="hud-wetness-fill" class="hud-flow-fill hud-wetness-fill" style="width: 0%"></div>
             </div>
           </div>
         </div>
 
         <div class="hud-right">
-          <button id="btn-route" class="hud-btn" type="button">Endless</button>
-          <button id="btn-mode" class="hud-btn" type="button">Zen</button>
-          <button id="btn-leaderboard" class="hud-btn" type="button">Board</button>
-          <button id="btn-lang" class="hud-btn" type="button">UA</button>
-          <button id="btn-mute" class="hud-btn" type="button" aria-pressed="false">Sound on</button>
-          <button id="btn-pause" class="hud-btn" type="button">Pause</button>
+          <button id="btn-mode" class="hud-btn-quiet hud-btn-mode" type="button">Classic</button>
+          <button id="btn-pause" class="hud-btn-quiet" type="button">Pause</button>
         </div>
       </div>
 
-      <div id="hud-pause-overlay" class="hud-overlay" hidden>
-        <div class="ema-plaque">
+      <div id="hud-pause-overlay" class="hud-overlay hud-overlay-soft" hidden>
+        <div class="ema-plaque" role="dialog" aria-modal="true" aria-labelledby="hud-pause-title">
           <h2 id="hud-pause-title" class="plaque-title">Paused</h2>
           <div class="plaque-actions">
             <button id="btn-resume" class="hud-btn hud-btn-primary" type="button">Resume</button>
             <button id="btn-pause-restart" class="hud-btn" type="button">Fly again</button>
           </div>
+
+          <div class="plaque-divider"></div>
+
+          <div class="pause-settings">
+            <h3 id="hud-pause-settings-title" class="pause-settings-title">Settings</h3>
+            <div class="pause-settings-grid">
+              <button id="btn-route" class="hud-btn hud-btn-quiet-surface" type="button">Endless</button>
+              <button id="btn-mute" class="hud-btn hud-btn-quiet-surface" type="button" aria-pressed="false">
+                Sound on
+              </button>
+              <button id="btn-lang" class="hud-btn hud-btn-quiet-surface" type="button">UA</button>
+              <button id="btn-leaderboard" class="hud-btn hud-btn-quiet-surface" type="button">Board</button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div id="hud-crash-overlay" class="hud-overlay" hidden>
-        <div class="ema-plaque">
+      <div id="hud-crash-overlay" class="hud-overlay hud-overlay-soft" hidden>
+        <div class="ema-plaque" role="dialog" aria-modal="true" aria-labelledby="hud-crash-title">
           <h2 id="hud-crash-title" class="plaque-title">Flight ended</h2>
           <div class="plaque-stats">
             <div class="plaque-stat">
@@ -123,6 +154,7 @@
 
           <div class="plaque-actions">
             <button id="btn-crash-restart" class="hud-btn hud-btn-primary" type="button">Fly again</button>
+            <button id="btn-crash-leaderboard" class="hud-btn" type="button">Board</button>
           </div>
         </div>
       </div>
