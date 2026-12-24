@@ -153,8 +153,16 @@ export function createWorker(options: WorkerOptions = {}) {
 
             const result = await env.DB.prepare(
               `SELECT player_name, score, clean_gates, best_streak, distance, route_date, created_at
-               FROM runs
-               WHERE route_type = 'daily' AND route_date = ?
+               FROM (
+                 SELECT player_name, score, clean_gates, best_streak, distance, route_date, created_at,
+                        ROW_NUMBER() OVER (
+                          PARTITION BY LOWER(player_name)
+                          ORDER BY score DESC, clean_gates DESC, created_at ASC
+                        ) AS rn
+                 FROM runs
+                 WHERE route_type = 'daily' AND route_date = ?
+               )
+               WHERE rn = 1
                ORDER BY score DESC, clean_gates DESC, created_at ASC
                LIMIT 10`,
             )
@@ -166,7 +174,15 @@ export function createWorker(options: WorkerOptions = {}) {
 
           const result = await env.DB.prepare(
             `SELECT player_name, score, clean_gates, best_streak, distance, route_date, created_at
-             FROM runs
+             FROM (
+               SELECT player_name, score, clean_gates, best_streak, distance, route_date, created_at,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY LOWER(player_name)
+                        ORDER BY score DESC, clean_gates DESC, created_at ASC
+                      ) AS rn
+               FROM runs
+             )
+             WHERE rn = 1
              ORDER BY score DESC, clean_gates DESC, created_at ASC
              LIMIT 10`,
           ).all<LeaderboardEntryRow>();
