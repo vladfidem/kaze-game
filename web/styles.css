@@ -54,39 +54,6 @@ body {
   outline: none;
 }
 
-/* World-anchored ema tags stay beneath HUD chrome and hide when paused/modal/inactive. */
-.ema-layer {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  overflow: hidden;
-  z-index: 5;
-}
-
-.ema-layer[hidden] {
-  display: none;
-}
-
-.ema-tag {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  padding: 0;
-  font-family: var(--kaze-font-display);
-  font-size: 0.72rem;
-  font-weight: 700;
-  line-height: 1.25;
-  white-space: nowrap;
-  color: var(--kaze-ink);
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  text-shadow: 0 1px 0 rgba(250, 245, 236, 0.55);
-}
-
-.ema-tag-self {
-  color: #7c2d1f;
-}
-
 #kaze-hud {
   position: fixed;
   inset: 0;
@@ -151,6 +118,128 @@ body {
   color: #ffd28a;
 }
 
+/* Subtle readable ink adjustments for dawn mist and autumn sunset phases */
+#kaze-hud[data-phase="dawn"] .hud-score,
+#kaze-hud[data-phase="dawn"] .hud-speed-val,
+#kaze-hud[data-phase="dawn"] .hud-distance-val,
+#kaze-hud[data-phase="dawn"] .title-wordmark {
+  color: #2f2a24;
+  text-shadow: 0 1px 10px rgba(255, 245, 228, 0.65);
+}
+
+#kaze-hud[data-phase="dawn"] .hud-meter-label,
+#kaze-hud[data-phase="dawn"] .title-prompt {
+  color: #554c43;
+  text-shadow: 0 1px 8px rgba(255, 245, 228, 0.7);
+}
+
+#kaze-hud[data-phase="dawn"] .hud-btn-quiet {
+  background: rgba(255, 248, 236, 0.4);
+}
+
+#kaze-hud[data-phase="sunset"] .hud-score,
+#kaze-hud[data-phase="sunset"] .hud-speed-val,
+#kaze-hud[data-phase="sunset"] .hud-distance-val,
+#kaze-hud[data-phase="sunset"] .title-wordmark {
+  color: #2a211b;
+  text-shadow: 0 1px 8px rgba(255, 222, 174, 0.56);
+}
+
+#kaze-hud[data-phase="sunset"] .hud-meter-label,
+#kaze-hud[data-phase="sunset"] .title-prompt {
+  color: #4d3b30;
+  text-shadow: 0 1px 6px rgba(255, 222, 174, 0.5);
+}
+
+#kaze-hud[data-phase="sunset"] .hud-btn-quiet {
+  color: #2a211b;
+  background: rgba(255, 236, 206, 0.42);
+}
+
+#kaze-hud[data-phase="sunset"] .hud-btn-quiet:hover {
+  background: rgba(255, 242, 220, 0.7);
+  border-color: rgba(110, 84, 72, 0.42);
+}
+
+#kaze-hud[data-phase="sunset"] .hud-flow-track {
+  background: rgba(59, 44, 34, 0.18);
+}
+
+#kaze-hud[data-phase="night"] .title-wordmark {
+  color: #faf5ec;
+  text-shadow: 0 2px 18px rgba(20, 29, 48, 0.72);
+}
+
+#kaze-hud[data-phase="night"] .title-prompt {
+  color: rgba(250, 245, 236, 0.86);
+  text-shadow: 0 1px 10px rgba(20, 29, 48, 0.7);
+}
+
+/* Atmospheric title glide — unobstructed upper sky framing over the live diorama */
+.title-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: clamp(72px, 16vh, 148px);
+  gap: 10px;
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 480ms ease, transform 480ms ease, visibility 480ms ease;
+  z-index: 8;
+}
+
+.title-overlay[hidden],
+#kaze-hud[data-title-glide="false"] .title-overlay {
+  display: flex;
+  opacity: 0;
+  transform: translateY(-6px);
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.title-wordmark {
+  margin: 0;
+  font-family: var(--kaze-font-display);
+  font-size: clamp(2.8rem, 8.2vw, 4.6rem);
+  font-weight: 500;
+  line-height: 1.08;
+  letter-spacing: 0.22em;
+  padding-left: 0.22em;
+  color: var(--kaze-ink);
+  text-shadow:
+    0 1px 0 rgba(255, 248, 232, 0.65),
+    0 8px 28px rgba(244, 237, 225, 0.55);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.title-prompt {
+  margin: 0;
+  font-family: var(--kaze-font-ui);
+  font-size: clamp(0.88rem, 2.2vw, 0.98rem);
+  font-weight: 400;
+  line-height: 1.35;
+  letter-spacing: 0.03em;
+  color: var(--kaze-muted);
+  text-shadow: 0 1px 8px rgba(244, 237, 225, 0.72);
+  animation: kaze-prompt-breathe 3.6s ease-in-out infinite;
+}
+
+@keyframes kaze-prompt-breathe {
+  0%,
+  100% {
+    opacity: 0.88;
+  }
+  50% {
+    opacity: 0.46;
+  }
+}
+
 .hud-top {
   display: flex;
   justify-content: space-between;
@@ -163,6 +252,12 @@ body {
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  transition: opacity 360ms ease;
+}
+
+#kaze-hud[data-title-glide="true"] .hud-left {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .hud-score-row {
@@ -829,7 +924,14 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .hud-flow-fill,
   .hud-btn,
-  .hud-btn-quiet {
+  .hud-btn-quiet,
+  .hud-left,
+  .title-overlay {
     transition: none;
+  }
+
+  .title-prompt {
+    animation: none;
+    opacity: 0.88;
   }
 }
