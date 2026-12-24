@@ -466,10 +466,12 @@ impl VisualEffects {
         let vx = crane_vx * 0.14 - 0.15 - self.next_rand() * 0.65;
         let vy = -0.55 - self.next_rand() * 0.95;
         let max_age = 0.72 + self.next_rand() * 0.36;
+        let dx = (self.next_rand() - 0.5) * 0.14;
+        let dz = (self.next_rand() - 0.5) * 0.08;
         self.droplets.push(WaterDroplet {
-            x: origin.x + (self.next_rand() - 0.5) * 0.14,
+            x: origin.x + dx,
             y: origin.y - 0.04,
-            z: origin.z + (self.next_rand() - 0.5) * 0.08,
+            z: origin.z + dz,
             vx,
             vy,
             age: 0.0,
@@ -995,7 +997,7 @@ mod tests {
             let cur = fx.phase_progress();
             if cur > 0.0 {
                 assert!(
-                    cur >= prev && cur >= 3.0 && cur < 4.0,
+                    cur >= prev && (3.0..4.0).contains(&cur),
                     "Dawn->Day must advance forward through 3.x (prev={prev}, cur={cur})"
                 );
                 prev = cur;

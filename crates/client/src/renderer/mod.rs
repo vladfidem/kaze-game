@@ -1,10 +1,11 @@
 pub mod effects;
+pub mod ema_texture;
 pub mod palette;
 
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use kaze_core::{GameMode, SimEvent, Simulation, WorldSnapshot};
+use kaze_core::{DayPhase, GameMode, SimEvent, Simulation, WorldSnapshot};
 use winit::application::ApplicationHandler;
 #[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
@@ -19,21 +20,24 @@ use crate::haptics;
 use crate::i18n::Locale;
 use crate::input::{FixedStepper, InputController};
 use crate::leaderboard::{
-    compute_ema_markers, encode_base64, project_ema_markers, EmaMarker, LeaderboardState,
-    ProjectedEma, RunSubmission, MAX_REPLAY_B64_CHARS,
+    compute_ema_markers, encode_base64, EmaMarker, LeaderboardState, RunSubmission,
+    MAX_REPLAY_B64_CHARS,
 };
 use crate::meshes::math::Vec3;
-use crate::meshes::{build_diorama_mesh, SceneMesh, Vertex3D};
+use crate::meshes::{build_diorama_mesh, EmaVertex, SceneMesh, Vertex3D};
 use crate::storage::{
     current_utc_date, load_profile, route_seed, save_profile, PlayerProfile, RouteKind,
 };
 use crate::ui::{HudHandle, HudState, UiCommand};
 use effects::VisualEffects;
-use palette::srgb_rgb_to_color;
+use ema_texture::EmaTextureCache;
+use palette::{celestial_state, srgb_rgb_to_color};
 
 pub use palette::{srgb_to_linear, washi_clear_color, WASHI_CREAM_SRGB};
 
 const INITIAL_VERTEX_CAPACITY: usize = 4096;
+const INITIAL_WATER_CAPACITY: usize = 256;
+const INITIAL_EMA_CAPACITY: usize = 48;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
 #[cfg(target_arch = "wasm32")]
@@ -47,13 +51,39 @@ pub struct SceneUniforms {
     pub sun_color_wet: [f32; 4],
     pub ambient_sky_night: [f32; 4],
     pub ambient_ground_fog: [f32; 4],
-    pub fog_color_unused: [f32; 4],
+    pub fog_color_clip: [f32; 4],
+    pub camera_pos_phase: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct WaterUniforms {
+    pub refl_view_proj: [[f32; 4]; 4],
+    pub celestial_info: [f32; 4],
+    pub highlight_color_srgb: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct PostUniforms {
     pub params: [f32; 4],
+    pub sun_uv_ray: [f32; 4],
+    pub grade_tint: [f32; 4],
+}
+
+struct OffscreenTargets {
+    _refl_color_texture: wgpu::Texture,
+    refl_color_view: wgpu::TextureView,
+    _refl_depth_texture: wgpu::Texture,
+    refl_depth_view: wgpu::TextureView,
+    _msaa_color_texture: Option<wgpu::Texture>,
+    msaa_color_view: Option<wgpu::TextureView>,
+    _scene_resolve_texture: wgpu::Texture,
+    scene_resolve_view: wgpu::TextureView,
+    _depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    water_bind_group: wgpu::BindGroup,
+    post_bind_group: wgpu::BindGroup,
 }
 
 struct Renderer {
@@ -61,22 +91,36 @@ struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    refl_opaque_pipeline: wgpu::RenderPipeline,
+    refl_translucent_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
+    ema_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
+    refl_scene_uniform_buf: wgpu::Buffer,
+    refl_scene_bind_group: wgpu::BindGroup,
     scene_uniform_buf: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
+    water_bgl: wgpu::BindGroupLayout,
+    water_uniform_buf: wgpu::Buffer,
+    refl_sampler: wgpu::Sampler,
+    post_bgl: wgpu::BindGroupLayout,
     post_uniform_buf: wgpu::Buffer,
-    post_bind_group: wgpu::BindGroup,
+    scene_sampler: wgpu::Sampler,
+    ema_cache: EmaTextureCache,
     opaque_vertex_buf: wgpu::Buffer,
     opaque_capacity: usize,
+    water_vertex_buf: wgpu::Buffer,
+    water_capacity: usize,
     translucent_vertex_buf: wgpu::Buffer,
     translucent_capacity: usize,
+    ema_vertex_buf: wgpu::Buffer,
+    ema_capacity: usize,
+    ema_vertex_scratch: Vec<EmaVertex>,
+    ema_bind_group_scratch: Vec<wgpu::BindGroup>,
     sample_count: u32,
-    msaa_color_texture: Option<wgpu::Texture>,
-    msaa_color_view: Option<wgpu::TextureView>,
-    depth_texture: Option<wgpu::Texture>,
-    depth_view: Option<wgpu::TextureView>,
+    targets: Option<OffscreenTargets>,
     mesh_scratch: SceneMesh,
     is_srgb: bool,
     configured: bool,
@@ -137,11 +181,16 @@ fn initial_surface_size(window: &Window) -> (u32, u32) {
     (size.width, size.height)
 }
 
-fn create_vertex_buffer(device: &wgpu::Device, label: &str, capacity: usize) -> wgpu::Buffer {
-    let byte_size = (capacity * std::mem::size_of::<Vertex3D>()) as wgpu::BufferAddress;
+fn create_vertex_buffer<T: Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    capacity: usize,
+) -> wgpu::Buffer {
+    let elem_size = std::mem::size_of::<T>().max(1);
+    let byte_size = (capacity.max(1) * elem_size) as wgpu::BufferAddress;
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: byte_size.max(std::mem::size_of::<Vertex3D>() as wgpu::BufferAddress),
+        size: byte_size,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -198,15 +247,30 @@ fn interpolate_snapshot(prev: &WorldSnapshot, curr: &WorldSnapshot, alpha: f32) 
     out
 }
 
-fn create_msaa_color_target(
+fn create_linear_clamp_sampler(device: &wgpu::Device, label: &str) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some(label),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    })
+}
+
+fn create_color_target(
     device: &wgpu::Device,
+    label: &str,
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
     sample_count: u32,
+    usage: wgpu::TextureUsages,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("kaze-msaa-color-texture"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
@@ -216,7 +280,7 @@ fn create_msaa_color_target(
         sample_count,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -225,12 +289,13 @@ fn create_msaa_color_target(
 
 fn create_depth_target(
     device: &wgpu::Device,
+    label: &str,
     width: u32,
     height: u32,
     sample_count: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("kaze-depth-texture"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
@@ -245,6 +310,171 @@ fn create_depth_target(
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_offscreen_targets(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    water_bgl: &wgpu::BindGroupLayout,
+    refl_sampler: &wgpu::Sampler,
+    water_uniform_buf: &wgpu::Buffer,
+    post_bgl: &wgpu::BindGroupLayout,
+    scene_sampler: &wgpu::Sampler,
+    post_uniform_buf: &wgpu::Buffer,
+) -> OffscreenTargets {
+    let refl_w = (width / 2).max(1);
+    let refl_h = (height / 2).max(1);
+    let (refl_color_texture, refl_color_view) = create_color_target(
+        device,
+        "kaze-refl-color-texture",
+        format,
+        refl_w,
+        refl_h,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let (refl_depth_texture, refl_depth_view) =
+        create_depth_target(device, "kaze-refl-depth-texture", refl_w, refl_h, 1);
+
+    let (scene_resolve_texture, scene_resolve_view) = create_color_target(
+        device,
+        "kaze-scene-resolve-texture",
+        format,
+        width,
+        height,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let (depth_texture, depth_view) =
+        create_depth_target(device, "kaze-depth-texture", width, height, sample_count);
+    let (msaa_color_texture, msaa_color_view) = if sample_count > 1 {
+        let (tex, view) = create_color_target(
+            device,
+            "kaze-msaa-color-texture",
+            format,
+            width,
+            height,
+            sample_count,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        (Some(tex), Some(view))
+    } else {
+        (None, None)
+    };
+
+    let water_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kaze-water-bg"),
+        layout: water_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&refl_color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(refl_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: water_uniform_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let post_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kaze-post-bg"),
+        layout: post_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&scene_resolve_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(scene_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: post_uniform_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    OffscreenTargets {
+        _refl_color_texture: refl_color_texture,
+        refl_color_view,
+        _refl_depth_texture: refl_depth_texture,
+        refl_depth_view,
+        _msaa_color_texture: msaa_color_texture,
+        msaa_color_view,
+        _scene_resolve_texture: scene_resolve_texture,
+        scene_resolve_view,
+        _depth_texture: depth_texture,
+        depth_view,
+        water_bind_group,
+        post_bind_group,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_diorama_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+    depth_write_enabled: bool,
+    blend: wgpu::BlendState,
+    vertex_layout: wgpu::VertexBufferLayout<'static>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[vertex_layout],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    })
 }
 
 impl Renderer {
@@ -319,26 +549,11 @@ impl Renderer {
 
         let sample_count = choose_sample_count(&adapter, format);
         let configured = width > 0 && height > 0;
-        let (msaa_color_texture, msaa_color_view, depth_texture, depth_view) = if configured {
+        if configured {
             surface.configure(&device, &config);
-            let (d_tex, d_view) = create_depth_target(&device, width, height, sample_count);
-            if sample_count > 1 {
-                let (m_tex, m_view) =
-                    create_msaa_color_target(&device, format, width, height, sample_count);
-                (Some(m_tex), Some(m_view), Some(d_tex), Some(d_view))
-            } else {
-                (None, None, Some(d_tex), Some(d_view))
-            }
-        } else {
-            (None, None, None, None)
-        };
+        }
 
-        // --- Diorama 3D pipelines (opaque + translucent) ---
-        let diorama_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kaze-diorama-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/diorama.wgsl").into()),
-        });
-
+        // --- Shared scene uniform layout + reflection/main buffers ---
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kaze-scene-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -353,13 +568,27 @@ impl Renderer {
             }],
         });
 
+        let refl_scene_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kaze-refl-scene-uniforms"),
+            size: std::mem::size_of::<SceneUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let refl_scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kaze-refl-scene-bg"),
+            layout: &scene_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: refl_scene_uniform_buf.as_entire_binding(),
+            }],
+        });
+
         let scene_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kaze-scene-uniforms"),
             size: std::mem::size_of::<SceneUniforms>() as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
         let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kaze-scene-bg"),
             layout: &scene_bgl,
@@ -375,95 +604,161 @@ impl Renderer {
             push_constant_ranges: &[],
         });
 
-        let opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kaze-diorama-opaque"),
-            layout: Some(&scene_layout),
-            vertex: wgpu::VertexState {
-                module: &diorama_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Vertex3D::LAYOUT],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &diorama_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview: None,
-            cache: None,
+        // --- Diorama 3D pipelines (half-res reflection + main MSAA diorama) ---
+        let diorama_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kaze-diorama-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/diorama.wgsl").into()),
         });
 
-        let translucent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kaze-diorama-translucent"),
-            layout: Some(&scene_layout),
-            vertex: wgpu::VertexState {
-                module: &diorama_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Vertex3D::LAYOUT],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &diorama_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview: None,
-            cache: None,
-        });
+        let refl_opaque_pipeline = create_diorama_pipeline(
+            &device,
+            "kaze-refl-opaque",
+            &scene_layout,
+            &diorama_shader,
+            format,
+            1,
+            true,
+            wgpu::BlendState::REPLACE,
+            Vertex3D::LAYOUT,
+        );
+        let refl_translucent_pipeline = create_diorama_pipeline(
+            &device,
+            "kaze-refl-translucent",
+            &scene_layout,
+            &diorama_shader,
+            format,
+            1,
+            false,
+            wgpu::BlendState::ALPHA_BLENDING,
+            Vertex3D::LAYOUT,
+        );
+        let opaque_pipeline = create_diorama_pipeline(
+            &device,
+            "kaze-diorama-opaque",
+            &scene_layout,
+            &diorama_shader,
+            format,
+            sample_count,
+            true,
+            wgpu::BlendState::REPLACE,
+            Vertex3D::LAYOUT,
+        );
+        let translucent_pipeline = create_diorama_pipeline(
+            &device,
+            "kaze-diorama-translucent",
+            &scene_layout,
+            &diorama_shader,
+            format,
+            sample_count,
+            false,
+            wgpu::BlendState::ALPHA_BLENDING,
+            Vertex3D::LAYOUT,
+        );
 
-        // --- Washi paper grain post overlay pipeline (3-vertex full-screen tri, no VBO) ---
+        // --- Planar-reflective pond water pipeline ---
+        let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kaze-water-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/water.wgsl").into()),
+        });
+        let water_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kaze-water-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let water_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kaze-water-uniforms"),
+            size: std::mem::size_of::<WaterUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kaze-water-layout"),
+            bind_group_layouts: &[&scene_bgl, &water_bgl],
+            push_constant_ranges: &[],
+        });
+        let water_pipeline = create_diorama_pipeline(
+            &device,
+            "kaze-water-pipeline",
+            &water_layout,
+            &water_shader,
+            format,
+            sample_count,
+            true,
+            wgpu::BlendState::REPLACE,
+            Vertex3D::LAYOUT,
+        );
+
+        // --- Textured cedar ema plaque pipeline ---
+        let ema_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kaze-ema-plaque-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/ema_plaque.wgsl").into()),
+        });
+        let ema_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kaze-ema-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ema_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kaze-ema-layout"),
+            bind_group_layouts: &[&scene_bgl, &ema_bgl],
+            push_constant_ranges: &[],
+        });
+        let ema_pipeline = create_diorama_pipeline(
+            &device,
+            "kaze-ema-pipeline",
+            &ema_layout,
+            &ema_shader,
+            format,
+            sample_count,
+            true,
+            wgpu::BlendState::REPLACE,
+            EmaVertex::LAYOUT,
+        );
+        let ema_cache = EmaTextureCache::new(&device, ema_bgl);
+
+        // --- Full-screen filmic grading, god-rays, and washi paper grain post pipeline ---
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kaze-washi-post-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/washi_post.wgsl").into()),
@@ -471,16 +766,34 @@ impl Renderer {
 
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kaze-post-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let post_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -488,15 +801,6 @@ impl Renderer {
             size: std::mem::size_of::<PostUniforms>() as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-
-        let post_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kaze-post-bg"),
-            layout: &post_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: post_uniform_buf.as_entire_binding(),
-            }],
         });
 
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -520,7 +824,7 @@ impl Renderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -539,13 +843,43 @@ impl Renderer {
             cache: None,
         });
 
-        let opaque_vertex_buf =
-            create_vertex_buffer(&device, "kaze-opaque-vertices", INITIAL_VERTEX_CAPACITY);
-        let translucent_vertex_buf = create_vertex_buffer(
+        let refl_sampler = create_linear_clamp_sampler(&device, "kaze-refl-sampler");
+        let scene_sampler = create_linear_clamp_sampler(&device, "kaze-scene-sampler");
+        let targets = if configured {
+            Some(create_offscreen_targets(
+                &device,
+                format,
+                width,
+                height,
+                sample_count,
+                &water_bgl,
+                &refl_sampler,
+                &water_uniform_buf,
+                &post_bgl,
+                &scene_sampler,
+                &post_uniform_buf,
+            ))
+        } else {
+            None
+        };
+
+        let opaque_vertex_buf = create_vertex_buffer::<Vertex3D>(
+            &device,
+            "kaze-opaque-vertices",
+            INITIAL_VERTEX_CAPACITY,
+        );
+        let water_vertex_buf = create_vertex_buffer::<Vertex3D>(
+            &device,
+            "kaze-water-vertices",
+            INITIAL_WATER_CAPACITY,
+        );
+        let translucent_vertex_buf = create_vertex_buffer::<Vertex3D>(
             &device,
             "kaze-translucent-vertices",
             INITIAL_VERTEX_CAPACITY,
         );
+        let ema_vertex_buf =
+            create_vertex_buffer::<EmaVertex>(&device, "kaze-ema-vertices", INITIAL_EMA_CAPACITY);
         let is_srgb = format.is_srgb();
 
         log::info!(
@@ -557,22 +891,36 @@ impl Renderer {
             device,
             queue,
             config,
+            refl_opaque_pipeline,
+            refl_translucent_pipeline,
             opaque_pipeline,
+            water_pipeline,
+            ema_pipeline,
             translucent_pipeline,
             post_pipeline,
+            refl_scene_uniform_buf,
+            refl_scene_bind_group,
             scene_uniform_buf,
             scene_bind_group,
+            water_bgl,
+            water_uniform_buf,
+            refl_sampler,
+            post_bgl,
             post_uniform_buf,
-            post_bind_group,
+            scene_sampler,
+            ema_cache,
             opaque_vertex_buf,
             opaque_capacity: INITIAL_VERTEX_CAPACITY,
+            water_vertex_buf,
+            water_capacity: INITIAL_WATER_CAPACITY,
             translucent_vertex_buf,
             translucent_capacity: INITIAL_VERTEX_CAPACITY,
+            ema_vertex_buf,
+            ema_capacity: INITIAL_EMA_CAPACITY,
+            ema_vertex_scratch: Vec::with_capacity(INITIAL_EMA_CAPACITY),
+            ema_bind_group_scratch: Vec::with_capacity(8),
             sample_count,
-            msaa_color_texture,
-            msaa_color_view,
-            depth_texture,
-            depth_view,
+            targets,
             mesh_scratch: SceneMesh::default(),
             is_srgb,
             configured,
@@ -642,33 +990,26 @@ impl Renderer {
         if width == 0 || height == 0 {
             self.config.width = width;
             self.config.height = height;
-            self.msaa_color_texture = None;
-            self.msaa_color_view = None;
-            self.depth_texture = None;
-            self.depth_view = None;
+            self.targets = None;
             self.configured = false;
             return;
         }
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        let (d_tex, d_view) = create_depth_target(&self.device, width, height, self.sample_count);
-        self.depth_texture = Some(d_tex);
-        self.depth_view = Some(d_view);
-        if self.sample_count > 1 {
-            let (m_tex, m_view) = create_msaa_color_target(
-                &self.device,
-                self.config.format,
-                width,
-                height,
-                self.sample_count,
-            );
-            self.msaa_color_texture = Some(m_tex);
-            self.msaa_color_view = Some(m_view);
-        } else {
-            self.msaa_color_texture = None;
-            self.msaa_color_view = None;
-        }
+        self.targets = Some(create_offscreen_targets(
+            &self.device,
+            self.config.format,
+            width,
+            height,
+            self.sample_count,
+            &self.water_bgl,
+            &self.refl_sampler,
+            &self.water_uniform_buf,
+            &self.post_bgl,
+            &self.scene_sampler,
+            &self.post_uniform_buf,
+        ));
         self.configured = true;
     }
 
@@ -676,10 +1017,7 @@ impl Renderer {
         if self.config.width > 0 && self.config.height > 0 {
             self.resize(self.config.width, self.config.height);
         } else {
-            self.msaa_color_texture = None;
-            self.msaa_color_view = None;
-            self.depth_texture = None;
-            self.depth_view = None;
+            self.targets = None;
             self.configured = false;
         }
     }
@@ -692,8 +1030,22 @@ impl Renderer {
         while next < needed {
             next = next.saturating_mul(2);
         }
-        self.opaque_vertex_buf = create_vertex_buffer(&self.device, "kaze-opaque-vertices", next);
+        self.opaque_vertex_buf =
+            create_vertex_buffer::<Vertex3D>(&self.device, "kaze-opaque-vertices", next);
         self.opaque_capacity = next;
+    }
+
+    fn ensure_water_capacity(&mut self, needed: usize) {
+        if needed <= self.water_capacity {
+            return;
+        }
+        let mut next = self.water_capacity.max(INITIAL_WATER_CAPACITY);
+        while next < needed {
+            next = next.saturating_mul(2);
+        }
+        self.water_vertex_buf =
+            create_vertex_buffer::<Vertex3D>(&self.device, "kaze-water-vertices", next);
+        self.water_capacity = next;
     }
 
     fn ensure_translucent_capacity(&mut self, needed: usize) {
@@ -705,8 +1057,21 @@ impl Renderer {
             next = next.saturating_mul(2);
         }
         self.translucent_vertex_buf =
-            create_vertex_buffer(&self.device, "kaze-translucent-vertices", next);
+            create_vertex_buffer::<Vertex3D>(&self.device, "kaze-translucent-vertices", next);
         self.translucent_capacity = next;
+    }
+
+    fn ensure_ema_capacity(&mut self, needed: usize) {
+        if needed <= self.ema_capacity {
+            return;
+        }
+        let mut next = self.ema_capacity.max(INITIAL_EMA_CAPACITY);
+        while next < needed {
+            next = next.saturating_mul(2);
+        }
+        self.ema_vertex_buf =
+            create_vertex_buffer::<EmaVertex>(&self.device, "kaze-ema-vertices", next);
+        self.ema_capacity = next;
     }
 
     fn render(
@@ -714,13 +1079,16 @@ impl Renderer {
         snapshot: &WorldSnapshot,
         fx: &VisualEffects,
         ema_markers: &[EmaMarker],
-    ) -> Result<Option<effects::CameraRig>, wgpu::SurfaceError> {
-        if !self.configured || self.depth_view.is_none() {
-            return Ok(None);
+    ) -> Result<(), wgpu::SurfaceError> {
+        if !self.configured || self.targets.is_none() {
+            return Ok(());
         }
 
         let rig = fx.camera_rig(self.config.width, self.config.height);
         let pal = fx.palette();
+        let phase_progress = fx.phase_progress();
+        let cel = celestial_state(phase_progress);
+
         build_diorama_mesh(
             snapshot,
             fx,
@@ -738,6 +1106,14 @@ impl Renderer {
                 bytemuck::cast_slice(&self.mesh_scratch.opaque),
             );
         }
+        if !self.mesh_scratch.water.is_empty() {
+            self.ensure_water_capacity(self.mesh_scratch.water.len());
+            self.queue.write_buffer(
+                &self.water_vertex_buf,
+                0,
+                bytemuck::cast_slice(&self.mesh_scratch.water),
+            );
+        }
         if !self.mesh_scratch.translucent.is_empty() {
             self.ensure_translucent_capacity(self.mesh_scratch.translucent.len());
             self.queue.write_buffer(
@@ -747,24 +1123,59 @@ impl Renderer {
             );
         }
 
+        self.ema_vertex_scratch.clear();
+        self.ema_bind_group_scratch.clear();
+        for item in &self.mesh_scratch.ema_faces {
+            self.ema_vertex_scratch.extend_from_slice(&item.vertices);
+            let bg = self.ema_cache.get_or_create(
+                &self.device,
+                &self.queue,
+                &item.label,
+                item.is_personal_best,
+            );
+            self.ema_bind_group_scratch.push(bg.clone());
+        }
+        if !self.ema_vertex_scratch.is_empty() {
+            self.ensure_ema_capacity(self.ema_vertex_scratch.len());
+            self.queue.write_buffer(
+                &self.ema_vertex_buf,
+                0,
+                bytemuck::cast_slice(&self.ema_vertex_scratch),
+            );
+        }
+
+        let refl_vp = rig.reflection_view_proj();
         let sun_dir = Vec3::from_array(pal.sun_dir).normalize();
         let sun_col = srgb_rgb_to_color(pal.sun_color, 1.0, self.is_srgb);
         let amb_sky = srgb_rgb_to_color(pal.ambient_sky, 1.0, self.is_srgb);
         let amb_ground = srgb_rgb_to_color(pal.ambient_ground, 1.0, self.is_srgb);
         let fog_col = srgb_rgb_to_color(pal.fog, 1.0, self.is_srgb);
+        let fog_density = 0.72 + pal.night_factor * 0.12;
+        let camera_pos_phase = [rig.eye.x, rig.eye.y, rig.eye.z, phase_progress];
+
+        let refl_scene_uniforms = SceneUniforms {
+            view_proj: refl_vp.to_cols_array_2d(),
+            sun_dir_time: [sun_dir.x, sun_dir.y, sun_dir.z, fx.time_s()],
+            sun_color_wet: [sun_col[0], sun_col[1], sun_col[2], snapshot.wetness],
+            ambient_sky_night: [amb_sky[0], amb_sky[1], amb_sky[2], pal.night_factor],
+            ambient_ground_fog: [amb_ground[0], amb_ground[1], amb_ground[2], fog_density],
+            fog_color_clip: [fog_col[0], fog_col[1], fog_col[2], 1.0],
+            camera_pos_phase,
+        };
+        self.queue.write_buffer(
+            &self.refl_scene_uniform_buf,
+            0,
+            bytemuck::bytes_of(&refl_scene_uniforms),
+        );
 
         let scene_uniforms = SceneUniforms {
             view_proj: rig.view_proj.to_cols_array_2d(),
             sun_dir_time: [sun_dir.x, sun_dir.y, sun_dir.z, fx.time_s()],
             sun_color_wet: [sun_col[0], sun_col[1], sun_col[2], snapshot.wetness],
             ambient_sky_night: [amb_sky[0], amb_sky[1], amb_sky[2], pal.night_factor],
-            ambient_ground_fog: [
-                amb_ground[0],
-                amb_ground[1],
-                amb_ground[2],
-                0.72 + pal.night_factor * 0.12,
-            ],
-            fog_color_unused: [fog_col[0], fog_col[1], fog_col[2], rig.eye.z],
+            ambient_ground_fog: [amb_ground[0], amb_ground[1], amb_ground[2], fog_density],
+            fog_color_clip: [fog_col[0], fog_col[1], fog_col[2], 0.0],
+            camera_pos_phase,
         };
         self.queue.write_buffer(
             &self.scene_uniform_buf,
@@ -772,13 +1183,47 @@ impl Renderer {
             bytemuck::bytes_of(&scene_uniforms),
         );
 
+        // Match celestial disc positions in meshes/mod.rs (z = -17.0).
+        let sun_world = Vec3::new(
+            rig.anchor_x + cel.sun_offset[0] * 11.5,
+            2.6 + cel.sun_offset[1] * 7.4,
+            -17.0,
+        );
+        let moon_world = Vec3::new(
+            rig.anchor_x + cel.moon_offset[0] * 10.5,
+            2.8 + cel.moon_offset[1] * 7.2,
+            -17.0,
+        );
+        let (active_cel, shimmer_rgb) = if cel.sun_alpha >= cel.moon_alpha {
+            (sun_world, pal.light)
+        } else {
+            (moon_world, [0.97, 0.95, 0.89])
+        };
+        let shimmer_col = srgb_rgb_to_color(shimmer_rgb, 1.0, self.is_srgb);
+        let is_srgb_f = if self.is_srgb { 1.0 } else { 0.0 };
+
+        let water_uniforms = WaterUniforms {
+            refl_view_proj: refl_vp.to_cols_array_2d(),
+            celestial_info: [active_cel.x, active_cel.y, cel.moon_alpha, cel.sun_alpha],
+            highlight_color_srgb: [shimmer_col[0], shimmer_col[1], shimmer_col[2], is_srgb_f],
+        };
+        self.queue.write_buffer(
+            &self.water_uniform_buf,
+            0,
+            bytemuck::bytes_of(&water_uniforms),
+        );
+
+        let cel_uv = rig.project_to_uv(active_cel);
+        let grade_tint = srgb_rgb_to_color(pal.light, 1.0, self.is_srgb);
         let post_uniforms = PostUniforms {
-            params: [
-                fx.time_s(),
-                pal.night_factor,
-                if self.is_srgb { 1.0 } else { 0.0 },
-                rig.aspect,
+            params: [fx.time_s(), pal.night_factor, is_srgb_f, rig.aspect],
+            sun_uv_ray: [
+                cel_uv[0],
+                cel_uv[1],
+                cel.god_ray_strength,
+                if fx.reduced_motion() { 1.0 } else { 0.0 },
             ],
+            grade_tint: [grade_tint[0], grade_tint[1], grade_tint[2], phase_progress],
         };
         self.queue.write_buffer(
             &self.post_uniform_buf,
@@ -786,11 +1231,14 @@ impl Renderer {
             bytemuck::bytes_of(&post_uniforms),
         );
 
+        let targets = self
+            .targets
+            .as_ref()
+            .expect("offscreen targets verified above");
         let output = self.surface.get_current_texture()?;
-        let color_view = output
+        let swapchain_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let depth_view = self.depth_view.as_ref().expect("depth view verified above");
 
         let mut encoder = self
             .device
@@ -799,11 +1247,59 @@ impl Renderer {
             });
 
         let clear_color = pal.clear_color(self.is_srgb);
-        // Pass 1: 3D Diorama (MSAA render target resolved into surface view when 4x MSAA is enabled).
+
+        // Pass 1: Half-res planar reflection (clipped below y = -0.02 in shader).
         {
-            let (pass_view, resolve_target, store_op) = match self.msaa_color_view.as_ref() {
-                Some(msaa_view) => (msaa_view, Some(&color_view), wgpu::StoreOp::Discard),
-                None => (&color_view, None, wgpu::StoreOp::Store),
+            let mut refl_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kaze-reflection-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.refl_color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.refl_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            refl_pass.set_bind_group(0, &self.refl_scene_bind_group, &[]);
+
+            if !self.mesh_scratch.opaque.is_empty() {
+                let bytes = (self.mesh_scratch.opaque.len() * std::mem::size_of::<Vertex3D>())
+                    as wgpu::BufferAddress;
+                refl_pass.set_pipeline(&self.refl_opaque_pipeline);
+                refl_pass.set_vertex_buffer(0, self.opaque_vertex_buf.slice(0..bytes));
+                refl_pass.draw(0..self.mesh_scratch.opaque.len() as u32, 0..1);
+            }
+
+            if !self.mesh_scratch.translucent.is_empty() {
+                let bytes = (self.mesh_scratch.translucent.len() * std::mem::size_of::<Vertex3D>())
+                    as wgpu::BufferAddress;
+                refl_pass.set_pipeline(&self.refl_translucent_pipeline);
+                refl_pass.set_vertex_buffer(0, self.translucent_vertex_buf.slice(0..bytes));
+                refl_pass.draw(0..self.mesh_scratch.translucent.len() as u32, 0..1);
+            }
+        }
+
+        // Pass 2: Main 3D diorama (resolves MSAA into scene_resolve_view when 4x MSAA is enabled).
+        {
+            let (pass_view, resolve_target, store_op) = match targets.msaa_color_view.as_ref() {
+                Some(msaa_view) => (
+                    msaa_view,
+                    Some(&targets.scene_resolve_view),
+                    wgpu::StoreOp::Discard,
+                ),
+                None => (&targets.scene_resolve_view, None, wgpu::StoreOp::Store),
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kaze-diorama-pass"),
@@ -816,7 +1312,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
+                    view: &targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -837,6 +1333,27 @@ impl Renderer {
                 pass.draw(0..self.mesh_scratch.opaque.len() as u32, 0..1);
             }
 
+            if !self.mesh_scratch.water.is_empty() {
+                let bytes = (self.mesh_scratch.water.len() * std::mem::size_of::<Vertex3D>())
+                    as wgpu::BufferAddress;
+                pass.set_pipeline(&self.water_pipeline);
+                pass.set_bind_group(1, &targets.water_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.water_vertex_buf.slice(0..bytes));
+                pass.draw(0..self.mesh_scratch.water.len() as u32, 0..1);
+            }
+
+            if !self.ema_bind_group_scratch.is_empty() {
+                let bytes = (self.ema_vertex_scratch.len() * std::mem::size_of::<EmaVertex>())
+                    as wgpu::BufferAddress;
+                pass.set_pipeline(&self.ema_pipeline);
+                pass.set_vertex_buffer(0, self.ema_vertex_buf.slice(0..bytes));
+                for (i, bg) in self.ema_bind_group_scratch.iter().enumerate() {
+                    let start = (i * 6) as u32;
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.draw(start..start + 6, 0..1);
+                }
+            }
+
             if !self.mesh_scratch.translucent.is_empty() {
                 let bytes = (self.mesh_scratch.translucent.len() * std::mem::size_of::<Vertex3D>())
                     as wgpu::BufferAddress;
@@ -846,15 +1363,15 @@ impl Renderer {
             }
         }
 
-        // Pass 2: Full-screen subtle washi paper fiber grain & warm vignette overlay.
+        // Pass 3: Full-screen warm filmic grading, god-rays, and washi paper grain.
         {
             let mut post_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kaze-washi-post-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
+                    view: &swapchain_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -863,13 +1380,13 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             post_pass.set_pipeline(&self.post_pipeline);
-            post_pass.set_bind_group(0, &self.post_bind_group, &[]);
+            post_pass.set_bind_group(0, &targets.post_bind_group, &[]);
             post_pass.draw(0..3, 0..1);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-        Ok(Some(rig))
+        Ok(())
     }
 }
 
@@ -931,7 +1448,9 @@ struct App {
     leaderboard_open: bool,
     paused_before_lb: bool,
     ema_markers: Vec<EmaMarker>,
-    projected_ema: Vec<ProjectedEma>,
+    title_glide: bool,
+    title_x: f32,
+    title_time_s: f32,
     paused: bool,
     input: InputController,
     stepper: FixedStepper,
@@ -986,12 +1505,54 @@ impl App {
             leaderboard_open: false,
             paused_before_lb: false,
             ema_markers: Vec::new(),
-            projected_ema: Vec::new(),
+            title_glide: true,
+            title_x: 0.0,
+            title_time_s: 0.0,
             paused: false,
             input: InputController::new(),
             stepper: FixedStepper::new(),
             clock: MonotonicClock::new(),
         }
+    }
+
+    fn build_title_snapshot(&self) -> WorldSnapshot {
+        let mut snap = self.sim.snapshot();
+        snap.mode = self.mode;
+        snap.day_phase = DayPhase::Day;
+        snap.active = true;
+        snap.wetness = 0.0;
+        snap.score = 0;
+        snap.crane.x = self.title_x;
+        snap.crane.y = 5.2 + (self.title_time_s * 1.35).sin() * 0.32;
+        snap.crane.vx = 4.6;
+        snap.crane.vy = (self.title_time_s * 1.35).cos() * 0.43;
+        snap.crane.pitch = snap.crane.vy * 0.22;
+        snap.crane.wing_angle = (self.title_time_s * 2.2).sin() * 0.34;
+        snap.crane.diving = false;
+        snap.gates.clear();
+        snap.lanterns.clear();
+        snap.bamboos.clear();
+        snap.onsens.clear();
+        snap.mist_zones.clear();
+        snap
+    }
+
+    fn begin_run_from_title(&mut self, now_ms: f64) {
+        self.title_glide = false;
+        self.sim.reset(self.seed, self.mode);
+        let snap = self.sim.snapshot();
+        self.fx.begin_run_from_title(self.title_x, &snap);
+        self.prev_snapshot = snap;
+        self.run_recorded = false;
+        self.run_submitted = false;
+        self.zen_ticks_unsaved = 0;
+        self.paused = false;
+        self.leaderboard_open = false;
+        self.paused_before_lb = false;
+        self.audio.set_paused(false);
+        self.stepper.reset();
+        self.last_frame_ms = None;
+        self.input.press(now_ms);
     }
 
     fn flush_zen_progress(&mut self) {
@@ -1073,6 +1634,7 @@ impl App {
         self.run_recorded = false;
         self.run_submitted = false;
         self.zen_ticks_unsaved = 0;
+        self.title_glide = false;
         self.paused = false;
         self.leaderboard_open = false;
         self.paused_before_lb = false;
@@ -1087,7 +1649,18 @@ impl App {
             GameMode::Classic => GameMode::Zen,
             GameMode::Zen => GameMode::Classic,
         };
-        self.restart(next);
+        if self.title_glide {
+            self.mode = next;
+            self.seed = if self.mode == GameMode::Classic {
+                route_seed(self.route, &self.today_utc, self.run_counter)
+            } else {
+                route_seed(RouteKind::Endless, &self.today_utc, self.run_counter)
+            };
+            self.sim.reset(self.seed, self.mode);
+            self.prev_snapshot = self.sim.snapshot();
+        } else {
+            self.restart(next);
+        }
     }
 
     fn toggle_route(&mut self) {
@@ -1095,7 +1668,13 @@ impl App {
             return;
         }
         self.route = self.route.toggle();
-        self.restart(GameMode::Classic);
+        if self.title_glide {
+            self.seed = route_seed(self.route, &self.today_utc, self.run_counter);
+            self.sim.reset(self.seed, self.mode);
+            self.prev_snapshot = self.sim.snapshot();
+        } else {
+            self.restart(GameMode::Classic);
+        }
     }
 
     fn open_leaderboard(&mut self) {
@@ -1215,7 +1794,9 @@ impl App {
                         continue;
                     }
                     self.audio.unlock_on_gesture();
-                    if !self.sim.snapshot().active {
+                    if self.title_glide {
+                        self.begin_run_from_title(now_ms);
+                    } else if !self.sim.snapshot().active {
                         self.restart(self.mode);
                     } else if !self.paused {
                         self.input.press(now_ms);
@@ -1358,7 +1939,11 @@ impl ApplicationHandler<AppEvent> for App {
                         self.audio.unlock_on_gesture();
                         match code {
                             KeyCode::Space | KeyCode::ArrowUp | KeyCode::KeyW => {
-                                if !self.sim.snapshot().active && code == KeyCode::Space {
+                                if self.title_glide {
+                                    if !self.leaderboard_open {
+                                        self.begin_run_from_title(self.clock.now_ms());
+                                    }
+                                } else if !self.sim.snapshot().active && code == KeyCode::Space {
                                     self.restart(self.mode);
                                 } else if !self.paused {
                                     self.input.press(self.clock.now_ms());
@@ -1367,7 +1952,11 @@ impl ApplicationHandler<AppEvent> for App {
                             KeyCode::KeyP | KeyCode::Escape => self.toggle_pause(),
                             KeyCode::KeyR => self.restart(self.mode),
                             KeyCode::Enter => {
-                                if !self.sim.snapshot().active {
+                                if self.title_glide {
+                                    if !self.leaderboard_open {
+                                        self.begin_run_from_title(self.clock.now_ms());
+                                    }
+                                } else if !self.sim.snapshot().active {
                                     self.restart(self.mode);
                                 }
                             }
@@ -1391,7 +1980,11 @@ impl ApplicationHandler<AppEvent> for App {
                 ElementState::Pressed => {
                     if !self.leaderboard_open && !self.paused && self.sim.snapshot().active {
                         self.audio.unlock_on_gesture();
-                        self.input.press(self.clock.now_ms());
+                        if self.title_glide {
+                            self.begin_run_from_title(self.clock.now_ms());
+                        } else {
+                            self.input.press(self.clock.now_ms());
+                        }
                     }
                 }
                 ElementState::Released => self.input.release(),
@@ -1400,7 +1993,11 @@ impl ApplicationHandler<AppEvent> for App {
                 TouchPhase::Started => {
                     if !self.leaderboard_open && !self.paused && self.sim.snapshot().active {
                         self.audio.unlock_on_gesture();
-                        self.input.press(self.clock.now_ms());
+                        if self.title_glide {
+                            self.begin_run_from_title(self.clock.now_ms());
+                        } else {
+                            self.input.press(self.clock.now_ms());
+                        }
                     }
                 }
                 TouchPhase::Ended | TouchPhase::Cancelled => self.input.release(),
@@ -1418,60 +2015,74 @@ impl ApplicationHandler<AppEvent> for App {
                 };
 
                 self.frame_events.clear();
-                let ticks = self.stepper.tick_at(now_ms / 1000.0);
-                if !self.paused {
-                    for _ in 0..ticks {
-                        self.prev_snapshot = self.sim.snapshot();
-                        let input = self.input.next_input(now_ms);
-                        let evs = self.sim.step(input);
-                        self.frame_events.extend(evs);
-                        if self.mode == GameMode::Zen {
-                            self.zen_ticks_unsaved = self.zen_ticks_unsaved.saturating_add(1);
+                let (hud_snapshot, render_snapshot) = if self.title_glide {
+                    if !self.paused {
+                        self.title_time_s += frame_dt_s;
+                        self.title_x += 4.6 * frame_dt_s;
+                    }
+                    let title_snap = self.build_title_snapshot();
+                    if !self.paused {
+                        self.fx.update_title_glide(&title_snap, frame_dt_s);
+                    }
+                    self.ema_markers.clear();
+                    (title_snap.clone(), title_snap)
+                } else {
+                    let ticks = self.stepper.tick_at(now_ms / 1000.0);
+                    if !self.paused {
+                        for _ in 0..ticks {
+                            self.prev_snapshot = self.sim.snapshot();
+                            let input = self.input.next_input(now_ms);
+                            let evs = self.sim.step(input);
+                            self.frame_events.extend(evs);
+                            if self.mode == GameMode::Zen {
+                                self.zen_ticks_unsaved = self.zen_ticks_unsaved.saturating_add(1);
+                            }
                         }
                     }
-                }
 
-                let snapshot = self.sim.snapshot();
-                if snapshot.mode == GameMode::Classic && !snapshot.active && !self.run_recorded {
-                    self.run_recorded = true;
-                    let is_daily = self.route == RouteKind::Daily;
-                    self.profile.record_run(
-                        GameMode::Classic,
-                        is_daily,
+                    let snapshot = self.sim.snapshot();
+                    if snapshot.mode == GameMode::Classic && !snapshot.active && !self.run_recorded
+                    {
+                        self.run_recorded = true;
+                        let is_daily = self.route == RouteKind::Daily;
+                        self.profile.record_run(
+                            GameMode::Classic,
+                            is_daily,
+                            &self.today_utc,
+                            &snapshot.stats,
+                            snapshot.score,
+                        );
+                        save_profile(&self.profile);
+                        self.maybe_submit_classic_run(&snapshot);
+                    }
+
+                    if !self.paused {
+                        self.fx.update(&snapshot, &self.frame_events, frame_dt_s);
+                        haptics::trigger_haptics(&self.frame_events, self.fx.reduced_motion());
+                    }
+                    self.audio
+                        .update(&snapshot, &self.frame_events, self.paused);
+
+                    let render_snapshot = if self.paused || !snapshot.active {
+                        snapshot.clone()
+                    } else {
+                        interpolate_snapshot(&self.prev_snapshot, &snapshot, self.stepper.alpha())
+                    };
+
+                    self.ema_markers = compute_ema_markers(
+                        &render_snapshot,
+                        &self.profile,
+                        self.route,
                         &self.today_utc,
-                        &snapshot.stats,
-                        snapshot.score,
+                        self.leaderboard.entries_for_route(self.route),
+                        self.locale.strings().your_best_marker,
                     );
-                    save_profile(&self.profile);
-                    self.maybe_submit_classic_run(&snapshot);
-                }
-
-                if !self.paused {
-                    self.fx.update(&snapshot, &self.frame_events, frame_dt_s);
-                    haptics::trigger_haptics(&self.frame_events, self.fx.reduced_motion());
-                }
-                self.audio
-                    .update(&snapshot, &self.frame_events, self.paused);
-
-                let render_snapshot = if self.paused || !snapshot.active {
-                    snapshot.clone()
-                } else {
-                    interpolate_snapshot(&self.prev_snapshot, &snapshot, self.stepper.alpha())
+                    (snapshot, render_snapshot)
                 };
 
-                self.ema_markers = compute_ema_markers(
-                    &render_snapshot,
-                    &self.profile,
-                    self.route,
-                    &self.today_utc,
-                    self.leaderboard.entries_for_route(self.route),
-                    self.locale.strings().your_best_marker,
-                );
-
-                let mut active_rig = None;
                 if let Some(renderer) = &mut self.renderer {
                     match renderer.render(&render_snapshot, &self.fx, &self.ema_markers) {
-                        Ok(rig) => active_rig = rig,
+                        Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(window) = &self.window {
                                 let size = window.inner_size();
@@ -1494,13 +2105,6 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
 
-                if let Some(rig) = active_rig {
-                    self.projected_ema =
-                        project_ema_markers(&self.ema_markers, &rig, self.fx.time_s());
-                } else {
-                    self.projected_ema.clear();
-                }
-
                 if let Some(hud) = &self.hud {
                     let display_entries = self.leaderboard.display_entries(
                         &self.profile,
@@ -1508,7 +2112,7 @@ impl ApplicationHandler<AppEvent> for App {
                         self.locale.strings().your_best_marker,
                     );
                     hud.sync(&HudState {
-                        snapshot: &snapshot,
+                        snapshot: &hud_snapshot,
                         locale: self.locale,
                         route: self.route,
                         today_utc: &self.today_utc,
@@ -1522,7 +2126,7 @@ impl ApplicationHandler<AppEvent> for App {
                         leaderboard_offline: self.leaderboard.offline,
                         leaderboard_entries: &display_entries,
                         ema_count: self.ema_markers.len(),
-                        projected_ema: &self.projected_ema,
+                        title_glide: self.title_glide,
                     });
                 }
             }
@@ -1575,9 +2179,11 @@ mod tests {
     #[test]
     fn uniform_structs_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<SceneUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<SceneUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 160);
+        assert_eq!(std::mem::size_of::<WaterUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<WaterUniforms>(), 96);
         assert_eq!(std::mem::size_of::<PostUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<PostUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 48);
     }
 
     #[test]

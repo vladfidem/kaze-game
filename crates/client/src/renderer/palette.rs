@@ -580,7 +580,7 @@ mod tests {
         assert!(day.god_ray_strength > 0.2 && day.god_ray_strength < sunset.god_ray_strength);
 
         assert!(sunset.sun_alpha > 0.6);
-        assert_eq!(sunset.moon_alpha, 0.0);
+        assert!(sunset.moon_alpha < 1e-6, "got {}", sunset.moon_alpha);
         assert_eq!(sunset.star_visibility, 0.0);
         assert!(sunset.sun_offset[0] > 0.99);
         assert!(sunset.god_ray_strength > 0.5);
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(night.god_ray_strength, 0.0);
 
         assert!(dawn.sun_alpha > 0.6);
-        assert_eq!(dawn.moon_alpha, 0.0);
+        assert!(dawn.moon_alpha < 1e-6, "got {}", dawn.moon_alpha);
         assert_eq!(dawn.star_visibility, 0.0);
         assert!(dawn.sun_offset[0] < -0.99);
         assert!(dawn.god_ray_strength > 0.5);

@@ -230,7 +230,7 @@ pub fn generate_cedar_fallback_rgba(label: &str, is_personal_best: bool) -> Vec<
                     let within = local_x % 12;
                     let glyph_bits = stable_hash(seed ^ (cell as u64).wrapping_mul(131));
                     let row_band = (y - 56) / 4;
-                    let stroke_on = (within >= 2 && within <= 8)
+                    let stroke_on = (2..=8).contains(&within)
                         && ((glyph_bits >> (row_band * 3 + (within % 3))) & 1 == 1);
                     if stroke_on {
                         r = 42.0;
@@ -408,7 +408,7 @@ mod tests {
         assert_ne!(a, c);
         assert_ne!(a, d);
         // All pixels should be opaque.
-        assert!(a.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(a.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         // Personal best stamp pixel at (213, 87) is vermilion #C84B31.
         let idx = ((87 * EMA_TEX_W + 213) * 4) as usize;
         assert_eq!(&c[idx..idx + 4], &[200, 75, 49, 255]);
