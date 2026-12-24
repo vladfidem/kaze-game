@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-client"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-core"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "khronos-egl"

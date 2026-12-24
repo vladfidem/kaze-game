@@ -44,6 +44,7 @@
       data-crane-y="5.200"
       data-crane-vx="5.200"
       data-speed="5.200"
+      data-distance="0.0"
       data-wetness="0.000"
       data-diving="false"
       data-paused="false"
@@ -67,16 +68,23 @@
             </div>
           </div>
 
-          <div id="hud-speed-wrap" class="hud-meter hud-speed">
-            <span id="hud-speed-label" class="hud-meter-label">Speed</span>
-            <span id="hud-speed-val" class="hud-speed-val hud-num">5.2</span>
-            <div class="hud-flow-track">
-              <div
-                id="hud-speed-fill"
-                class="hud-flow-fill hud-speed-fill"
-                data-fast="false"
-                style="width: 38%"
-              ></div>
+          <div class="hud-meters-row">
+            <div id="hud-speed-wrap" class="hud-meter hud-speed">
+              <span id="hud-speed-label" class="hud-meter-label">Speed</span>
+              <span id="hud-speed-val" class="hud-speed-val hud-num">5.2</span>
+              <div class="hud-flow-track">
+                <div
+                  id="hud-speed-fill"
+                  class="hud-flow-fill hud-speed-fill"
+                  data-fast="false"
+                  style="width: 38%"
+                ></div>
+              </div>
+            </div>
+
+            <div id="hud-distance-wrap" class="hud-meter hud-distance">
+              <span id="hud-distance-label" class="hud-meter-label">Distance</span>
+              <span id="hud-distance-val" class="hud-distance-val hud-num">0 m</span>
             </div>
           </div>
 
@@ -111,7 +119,7 @@
               <button id="btn-mute" class="hud-btn hud-btn-quiet-surface" type="button" aria-pressed="false">
                 Sound on
               </button>
-              <button id="btn-lang" class="hud-btn hud-btn-quiet-surface" type="button">UA</button>
+              <button id="btn-lang" class="hud-btn hud-btn-quiet-surface" type="button">EN</button>
               <button id="btn-leaderboard" class="hud-btn hud-btn-quiet-surface" type="button">Board</button>
             </div>
           </div>
