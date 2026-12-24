@@ -819,6 +819,15 @@ mod web {
                 "style",
                 &format!("width: {wet_pct}%"),
             );
+            set_attr(
+                &self.wetness_wrap,
+                "data-soaked",
+                if snapshot.wetness >= kaze_core::SOAKED_WETNESS_THRESHOLD {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
             set_hidden(&self.wetness_wrap, snapshot.wetness <= 0.02);
 
             let route_text = match state.route {
