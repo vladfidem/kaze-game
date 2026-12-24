@@ -61,6 +61,7 @@ impl Locale {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Strings {
     pub title: &'static str,
+    pub title_prompt: &'static str,
     pub play: &'static str,
     pub mode_classic: &'static str,
     pub mode_zen: &'static str,
@@ -104,6 +105,7 @@ pub struct Strings {
 
 pub const UK: Strings = Strings {
     title: "KAZE",
+    title_prompt: "Торкнись або натисни Пробіл",
     play: "Почати",
     mode_classic: "Класика",
     mode_zen: "Дзен",
@@ -147,6 +149,7 @@ pub const UK: Strings = Strings {
 
 pub const EN: Strings = Strings {
     title: "KAZE",
+    title_prompt: "Tap or press Space",
     play: "Play",
     mode_classic: "Classic",
     mode_zen: "Zen",
@@ -219,9 +222,10 @@ pub fn detect_browser_locale() -> Locale {
 mod tests {
     use super::*;
 
-    fn all_fields(s: &Strings) -> [&'static str; 40] {
+    fn all_fields(s: &Strings) -> [&'static str; 41] {
         [
             s.title,
+            s.title_prompt,
             s.play,
             s.mode_classic,
             s.mode_zen,

@@ -31,10 +31,9 @@
   <body>
     <canvas id="kaze-canvas" tabindex="0" aria-label="KAZE"></canvas>
 
-    <div id="kaze-ema-layer" class="ema-layer" aria-hidden="true"></div>
-
     <div
       id="kaze-hud"
+      data-title-glide="true"
       data-tick="0"
       data-score="0"
       data-mode="classic"
@@ -100,6 +99,11 @@
           <button id="btn-mode" class="hud-btn-quiet hud-btn-mode" type="button">Classic</button>
           <button id="btn-pause" class="hud-btn-quiet" type="button">Pause</button>
         </div>
+      </div>
+
+      <div id="hud-title-overlay" class="title-overlay">
+        <h1 id="hud-title-wordmark" class="title-wordmark">KAZE</h1>
+        <p id="hud-title-prompt" class="title-prompt">Tap or press Space</p>
       </div>
 
       <div id="hud-pause-overlay" class="hud-overlay hud-overlay-soft" hidden>

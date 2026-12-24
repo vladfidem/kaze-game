@@ -2,7 +2,7 @@
 
 use kaze_core::DayPhase;
 
-/// Dawn Mist — Japanese **Yo** pentatonic scale across two octaves (D4..B5).
+/// Day — Japanese **Yo** pentatonic scale across two octaves (D4..B5).
 pub const YO_FREQS_HZ: [f32; 10] = [
     293.66, // D4
     329.63, // E4
@@ -16,7 +16,7 @@ pub const YO_FREQS_HZ: [f32; 10] = [
     987.77, // B5
 ];
 
-/// Autumn Sunset — Japanese **Hirajoshi** pentatonic scale across two octaves (D4..Bb5).
+/// Sunset — Japanese **Hirajoshi** pentatonic scale across two octaves (D4..Bb5).
 pub const HIRAJOSHI_FREQS_HZ: [f32; 10] = [
     293.66, // D4
     329.63, // E4
@@ -30,7 +30,7 @@ pub const HIRAJOSHI_FREQS_HZ: [f32; 10] = [
     932.33, // Bb5
 ];
 
-/// Lantern Festival — Japanese **In-sen / Miyako-bushi** scale across two octaves (D4..C6).
+/// Night — Japanese **In-sen / Miyako-bushi** scale across two octaves (D4..C6).
 pub const INSEN_FREQS_HZ: [f32; 10] = [
     293.66,  // D4
     311.13,  // Eb4
@@ -42,6 +42,20 @@ pub const INSEN_FREQS_HZ: [f32; 10] = [
     783.99,  // G5
     880.00,  // A5
     1046.50, // C6
+];
+
+/// Dawn — Japanese **Akebono** pentatonic scale across two octaves (D4..B5).
+pub const AKEBONO_FREQS_HZ: [f32; 10] = [
+    293.66, // D4
+    329.63, // E4
+    349.23, // F4
+    440.00, // A4
+    493.88, // B4
+    587.33, // D5
+    659.25, // E5
+    698.46, // F5
+    880.00, // A5
+    987.77, // B5
 ];
 
 /// Four 8-note melodic motifs cycled continuously past streak 10 so melodies never plateau.
@@ -117,9 +131,10 @@ impl KotoPhrase {
 /// Returns the 10-note pentatonic scale associated with the current day phase.
 pub fn scale_for_phase(phase: DayPhase) -> &'static [f32; 10] {
     match phase {
-        DayPhase::DawnMist => &YO_FREQS_HZ,
-        DayPhase::AutumnSunset => &HIRAJOSHI_FREQS_HZ,
-        DayPhase::LanternFestival => &INSEN_FREQS_HZ,
+        DayPhase::Day => &YO_FREQS_HZ,
+        DayPhase::Sunset => &HIRAJOSHI_FREQS_HZ,
+        DayPhase::Night => &INSEN_FREQS_HZ,
+        DayPhase::Dawn => &AKEBONO_FREQS_HZ,
     }
 }
 
@@ -255,9 +270,10 @@ mod tests {
     #[test]
     fn clean_streaks_one_through_ten_climb_each_phase_scale() {
         for phase in [
-            DayPhase::DawnMist,
-            DayPhase::AutumnSunset,
-            DayPhase::LanternFestival,
+            DayPhase::Day,
+            DayPhase::Sunset,
+            DayPhase::Night,
+            DayPhase::Dawn,
         ] {
             let scale = scale_for_phase(phase);
             let mut prev = koto_phrase(phase, 1, true, 1).as_slice()[0].freq_hz;
@@ -279,9 +295,10 @@ mod tests {
     #[test]
     fn streaks_past_ten_cycle_melodic_motifs_and_never_plateau() {
         for phase in [
-            DayPhase::DawnMist,
-            DayPhase::AutumnSunset,
-            DayPhase::LanternFestival,
+            DayPhase::Day,
+            DayPhase::Sunset,
+            DayPhase::Night,
+            DayPhase::Dawn,
         ] {
             let seq: Vec<u32> = (11..=35)
                 .map(|s| {
@@ -306,7 +323,7 @@ mod tests {
     #[test]
     fn every_fifth_clean_gate_yields_staggered_multi_note_chord() {
         for streak in [5, 10, 15, 20, 25, 30] {
-            let phrase = koto_phrase(DayPhase::DawnMist, streak, true, streak);
+            let phrase = koto_phrase(DayPhase::Day, streak, true, streak);
             let notes = phrase.as_slice();
             assert!(
                 notes.len() >= 2,
@@ -321,15 +338,15 @@ mod tests {
         }
 
         // Non-fifth streaks produce a single melody note.
-        assert_eq!(koto_phrase(DayPhase::DawnMist, 3, true, 3).len(), 1);
-        assert_eq!(koto_phrase(DayPhase::DawnMist, 12, true, 12).len(), 1);
+        assert_eq!(koto_phrase(DayPhase::Day, 3, true, 3).len(), 1);
+        assert_eq!(koto_phrase(DayPhase::Day, 12, true, 12).len(), 1);
     }
 
     #[test]
     fn non_clean_passes_vary_calmly_and_phases_have_distinct_scales() {
-        let mut prev = koto_phrase(DayPhase::DawnMist, 0, false, 0).as_slice()[0].freq_hz;
+        let mut prev = koto_phrase(DayPhase::Day, 0, false, 0).as_slice()[0].freq_hz;
         for g in 1..=8 {
-            let f = koto_phrase(DayPhase::DawnMist, g, false, 0).as_slice()[0].freq_hz;
+            let f = koto_phrase(DayPhase::Day, g, false, 0).as_slice()[0].freq_hz;
             assert_ne!(
                 (f * 100.0).round() as u32,
                 (prev * 100.0).round() as u32,
@@ -338,22 +355,28 @@ mod tests {
             prev = f;
         }
 
-        assert_ne!(
-            scale_for_phase(DayPhase::DawnMist),
-            scale_for_phase(DayPhase::AutumnSunset)
-        );
-        assert_ne!(
-            scale_for_phase(DayPhase::AutumnSunset),
-            scale_for_phase(DayPhase::LanternFestival)
-        );
-        assert_ne!(
-            scale_for_phase(DayPhase::DawnMist),
-            scale_for_phase(DayPhase::LanternFestival)
-        );
+        let phases = [
+            DayPhase::Day,
+            DayPhase::Sunset,
+            DayPhase::Night,
+            DayPhase::Dawn,
+        ];
+        for (i, &a) in phases.iter().enumerate() {
+            for &b in &phases[i + 1..] {
+                assert_ne!(
+                    scale_for_phase(a),
+                    scale_for_phase(b),
+                    "scales for {a:?} and {b:?} must be distinct"
+                );
+            }
+        }
 
-        let chord = day_phase_chord(DayPhase::AutumnSunset);
-        assert_eq!(chord.len(), 3);
-        let n = chord.as_slice();
+        let dawn_chord = day_phase_chord(DayPhase::Dawn);
+        assert_eq!(dawn_chord.len(), 3);
+        let n = dawn_chord.as_slice();
+        assert!((n[0].freq_hz - AKEBONO_FREQS_HZ[0]).abs() < 0.01);
+        assert!((n[1].freq_hz - AKEBONO_FREQS_HZ[2]).abs() < 0.01);
+        assert!((n[2].freq_hz - AKEBONO_FREQS_HZ[5]).abs() < 0.01);
         assert!(n[0].freq_hz < n[1].freq_hz && n[1].freq_hz < n[2].freq_hz);
         assert!(n[0].delay_s < n[1].delay_s && n[1].delay_s < n[2].delay_s);
     }
