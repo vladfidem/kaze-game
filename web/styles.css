@@ -346,9 +346,9 @@ body {
   font-weight: 500;
   line-height: 1.2;
   color: var(--kaze-ink);
-  background: var(--kaze-washi);
-  border: 1px solid var(--kaze-cedar);
-  border-radius: 4px;
+  background: rgba(250, 245, 236, 0.72);
+  border: 1px solid rgba(196, 168, 130, 0.78);
+  border-radius: 5px;
   padding: 7px 12px;
   min-height: 36px;
   cursor: pointer;
@@ -358,8 +358,8 @@ body {
 }
 
 .hud-btn-quiet-surface {
-  background: rgba(244, 237, 225, 0.66);
-  border-color: rgba(196, 168, 130, 0.7);
+  background: rgba(250, 245, 236, 0.52);
+  border-color: rgba(196, 168, 130, 0.62);
 }
 
 .hud-btn-sm {
@@ -428,11 +428,11 @@ body {
 }
 
 .hud-overlay-soft {
-  background: rgba(42, 38, 34, 0.14);
+  background: rgba(42, 38, 34, 0.08);
 }
 
 .hud-overlay-scrim {
-  background: rgba(42, 38, 34, 0.24);
+  background: rgba(42, 38, 34, 0.16);
 }
 
 .hud-overlay[hidden],
@@ -446,17 +446,17 @@ body {
 
 .ema-plaque {
   width: min(344px, 92vw);
-  background: rgba(251, 247, 239, 0.94);
-  border: 1px solid rgba(196, 168, 130, 0.85);
-  border-radius: 8px;
+  background: rgba(251, 247, 239, 0.72);
+  border: 1px solid rgba(255, 252, 246, 0.72);
+  border-radius: 10px;
   padding: 26px 24px 24px;
   text-align: center;
   color: var(--kaze-ink);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(14px) saturate(115%);
+  -webkit-backdrop-filter: blur(14px) saturate(115%);
   box-shadow:
-    inset 0 0 0 1px rgba(255, 253, 248, 0.7),
-    0 16px 38px rgba(42, 38, 34, 0.14);
+    inset 0 0 0 1px rgba(196, 168, 130, 0.42),
+    0 18px 42px rgba(42, 38, 34, 0.16);
 }
 
 .ema-plaque-wide {
@@ -465,6 +465,7 @@ body {
   overflow-y: auto;
   text-align: left;
   padding: 22px 22px 20px;
+  background: rgba(251, 247, 239, 0.76);
 }
 
 .plaque-header {
@@ -612,9 +613,9 @@ body {
   font-family: var(--kaze-font-ui);
   font-size: 0.9rem;
   color: var(--kaze-ink);
-  background: #fffdf8;
-  border: 1px solid var(--kaze-cedar);
-  border-radius: 4px;
+  background: rgba(255, 253, 248, 0.84);
+  border: 1px solid rgba(196, 168, 130, 0.75);
+  border-radius: 5px;
   user-select: text;
   -webkit-user-select: text;
 }
