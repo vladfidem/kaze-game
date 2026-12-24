@@ -3,6 +3,7 @@ pub const FIXED_DT: f32 = 1.0 / 120.0;
 pub const WATER_Y: f32 = 0.0;
 pub const CEILING_Y: f32 = 10.0;
 pub const WATER_SKIM_HEIGHT: f32 = 0.45;
+pub const SOAKED_WETNESS_THRESHOLD: f32 = 0.95;
 
 pub const CRANE_VISUAL_HALF_W: f32 = 0.34;
 pub const CRANE_VISUAL_HALF_H: f32 = 0.22;
