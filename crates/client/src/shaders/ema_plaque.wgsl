@@ -48,13 +48,11 @@ fn vs_main(in: EmaVertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Planar reflection clip plane (no clip_distances builtin for WebGL2 compatibility).
-    if (scene.fog_color_clip.w > 0.5 && in.world_pos.y < -0.02) {
-        discard;
-    }
-
+    // Sample before conditional discard so implicit derivatives stay defined on WebGL2/GLSL ES 3.0.
     let tex = textureSample(ema_tex, ema_sampler, in.uv);
-    if (tex.a < 0.02) {
+
+    // Planar reflection clip plane (no clip_distances builtin for WebGL2 compatibility).
+    if ((scene.fog_color_clip.w > 0.5 && in.world_pos.y < -0.02) || tex.a < 0.02) {
         discard;
     }
 

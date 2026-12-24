@@ -2233,4 +2233,34 @@ mod tests {
             curr.crane.x
         );
     }
+
+    #[test]
+    fn all_wgsl_shaders_parse_and_validate() {
+        let shaders = [
+            ("diorama.wgsl", include_str!("../shaders/diorama.wgsl")),
+            ("water.wgsl", include_str!("../shaders/water.wgsl")),
+            (
+                "ema_plaque.wgsl",
+                include_str!("../shaders/ema_plaque.wgsl"),
+            ),
+            (
+                "washi_post.wgsl",
+                include_str!("../shaders/washi_post.wgsl"),
+            ),
+        ];
+
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+
+        for (name, source) in shaders {
+            let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
+                panic!("failed to parse {name}:\n{}", err.emit_to_string(source))
+            });
+            validator.validate(&module).unwrap_or_else(|err| {
+                panic!("failed to validate {name}:\n{}", err.emit_to_string(source))
+            });
+        }
+    }
 }

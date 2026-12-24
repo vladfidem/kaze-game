@@ -78,8 +78,8 @@ fn fbm3(p: vec2<f32>) -> f32 {
     return n0 + n1 + n2;
 }
 
-fn mat_eq(mat_id: f32, target: f32) -> bool {
-    return abs(mat_id - target) < 0.25;
+fn mat_eq(mat_id: f32, expected: f32) -> bool {
+    return abs(mat_id - expected) < 0.25;
 }
 
 @fragment
