@@ -127,7 +127,7 @@ pub const UK: Strings = Strings {
     best_streak_label: "Найкраща серія",
     paused_label: "На паузі",
     crashed_title: "Політ завершено",
-    language_toggle: "EN",
+    language_toggle: "UA",
     route_endless: "Безмежний",
     route_daily: "Денний",
     leaderboard_btn: "Рейтинг",
@@ -170,7 +170,7 @@ pub const EN: Strings = Strings {
     best_streak_label: "Best streak",
     paused_label: "Paused",
     crashed_title: "Flight ended",
-    language_toggle: "UA",
+    language_toggle: "EN",
     route_endless: "Endless",
     route_daily: "Daily",
     leaderboard_btn: "Board",
@@ -300,6 +300,12 @@ mod tests {
 
         assert_eq!(Locale::Uk.toggle(), Locale::En);
         assert_eq!(Locale::En.toggle(), Locale::Uk);
+    }
+
+    #[test]
+    fn language_toggle_shows_active_language() {
+        assert_eq!(Locale::Uk.strings().language_toggle, "UA");
+        assert_eq!(Locale::En.strings().language_toggle, "EN");
     }
 
     #[test]
