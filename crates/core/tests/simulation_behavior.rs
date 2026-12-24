@@ -1,6 +1,7 @@
 use kaze_core::{
     daily_seed_utc, replay, DayPhase, GameMode, InputState, ReplayLog, SimConfig, SimEvent,
-    Simulation, CEILING_Y, CRANE_HITBOX_HALF_H, CRANE_VISUAL_HALF_H, WATER_Y,
+    Simulation, CEILING_Y, CRANE_HITBOX_HALF_H, CRANE_VISUAL_HALF_H, DAY_CYCLE_GATES,
+    GATES_PER_DAY_PHASE, WATER_Y,
 };
 
 #[test]
@@ -523,14 +524,9 @@ fn gate_pass_clean_streak_generous_hitbox_and_classic_crash_vs_zen_bounce() {
     }
     assert!(water_crashed, "steep dive into water in Classic must crash");
 
-    // 5) DayPhase transitions at 20 gates (AutumnSunset) and 45 gates (LanternFestival).
-    assert_eq!(DayPhase::from_gates(0), DayPhase::DawnMist);
-    assert_eq!(DayPhase::from_gates(19), DayPhase::DawnMist);
-    assert_eq!(DayPhase::from_gates(20), DayPhase::AutumnSunset);
-    assert_eq!(DayPhase::from_gates(44), DayPhase::AutumnSunset);
-    assert_eq!(DayPhase::from_gates(45), DayPhase::LanternFestival);
-
+    // 5) DayPhase transitions at 20 gates (Day -> Sunset).
     let mut pilot = Simulation::new(404, GameMode::Classic);
+    assert_eq!(pilot.snapshot().day_phase, DayPhase::Day);
     let mut saw_phase_change = false;
     for _ in 0..9000 {
         let s = pilot.snapshot();
@@ -556,7 +552,72 @@ fn gate_pass_clean_streak_generous_hitbox_and_classic_crash_vs_zen_bounce() {
         "expected DayPhaseChanged at 20 gates (passed={})",
         ps.stats.gates_passed
     );
-    assert_eq!(ps.day_phase, DayPhase::AutumnSunset);
+    assert_eq!(ps.day_phase, DayPhase::Sunset);
+}
+
+#[test]
+fn day_phase_cycles_infinitely_every_twenty_gates() {
+    assert_eq!(GATES_PER_DAY_PHASE, 20);
+    assert_eq!(DAY_CYCLE_GATES, 80);
+
+    assert_eq!(DayPhase::default(), DayPhase::Day);
+    assert_eq!(DayPhase::Day.as_str(), "day");
+    assert_eq!(DayPhase::Sunset.as_str(), "sunset");
+    assert_eq!(DayPhase::Night.as_str(), "night");
+    assert_eq!(DayPhase::Dawn.as_str(), "dawn");
+
+    let expected_ranges = [
+        (0..=19, DayPhase::Day),
+        (20..=39, DayPhase::Sunset),
+        (40..=59, DayPhase::Night),
+        (60..=79, DayPhase::Dawn),
+        (80..=99, DayPhase::Day),
+        (100..=119, DayPhase::Sunset),
+    ];
+    for (range, expected) in expected_ranges {
+        for gates in range {
+            assert_eq!(
+                DayPhase::from_gates(gates),
+                expected,
+                "gates={gates} should map to {expected:?}"
+            );
+        }
+    }
+
+    // Fly through a full 4-phase loop back to Day and record each DayPhaseChanged transition.
+    let mut pilot = Simulation::new(404, GameMode::Zen);
+    let mut transitions = Vec::new();
+    for _ in 0..40_000 {
+        let s = pilot.snapshot();
+        let target_y = s
+            .gates
+            .iter()
+            .find(|g| !g.passed)
+            .map(|g| g.gap_center_y)
+            .unwrap_or(5.0);
+        let flap = s.crane.y < target_y - 0.15 && s.crane.vy < 0.8;
+        let evs = pilot.step(InputState {
+            pressed: false,
+            flap_triggered: flap,
+        });
+        if evs.contains(&SimEvent::DayPhaseChanged) {
+            let after = pilot.snapshot();
+            transitions.push((after.stats.gates_passed, after.day_phase));
+            if transitions.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        transitions,
+        vec![
+            (20, DayPhase::Sunset),
+            (40, DayPhase::Night),
+            (60, DayPhase::Dawn),
+            (80, DayPhase::Day),
+        ],
+        "expected full infinite cycle transitions Day -> Sunset -> Night -> Dawn -> Day"
+    );
 }
 
 #[test]

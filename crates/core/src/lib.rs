@@ -11,8 +11,9 @@ pub use types::{
     BambooSnapshot, CraneSnapshot, DayPhase, GameMode, InputState, LanternSnapshot,
     MistZoneSnapshot, OnsenSnapshot, RunStats, SimConfig, SimEvent, ToriiGateSnapshot,
     WorldSnapshot, CEILING_Y, CRANE_HITBOX_HALF_H, CRANE_HITBOX_HALF_W, CRANE_VISUAL_HALF_H,
-    CRANE_VISUAL_HALF_W, FIXED_DT, GATE_PILLAR_HALF_W, LANTERN_RADIUS, SOAKED_WETNESS_THRESHOLD,
-    WATER_SKIM_HEIGHT, WATER_Y, WINDOW_AHEAD, WINDOW_BACK,
+    CRANE_VISUAL_HALF_W, DAY_CYCLE_GATES, FIXED_DT, GATES_PER_DAY_PHASE, GATE_PILLAR_HALF_W,
+    LANTERN_RADIUS, SOAKED_WETNESS_THRESHOLD, WATER_SKIM_HEIGHT, WATER_Y, WINDOW_AHEAD,
+    WINDOW_BACK,
 };
 
 use physics::CraneState;
@@ -53,7 +54,7 @@ impl Simulation {
             mode,
             config,
             tick: 0,
-            day_phase: DayPhase::DawnMist,
+            day_phase: DayPhase::Day,
             wetness: 0.0,
             wetness_quantized: 0,
             heat_dry_active: false,

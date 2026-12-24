@@ -1,14 +1,13 @@
 use kaze_core::{GameMode, WorldSnapshot, CEILING_Y};
 use serde::{Deserialize, Serialize};
 
-use crate::renderer::effects::CameraRig;
 use crate::storage::{PlayerProfile, RouteKind};
 
-pub const EMA_Z: f32 = 1.28;
+pub const EMA_Z: f32 = 1.36;
 pub const MAX_REPLAY_B64_CHARS: usize = 16_384;
 const MAX_RIVAL_EMA_MARKERS: usize = 3;
 
-/// Shared horizontal sway offset keeping the 3D *ema* plaque and projected label in lockstep.
+/// Shared horizontal sway offset keeping the 3D *ema* plaque swaying gently in the breeze.
 pub fn ema_sway_x(time_s: f32, gate_index: u32) -> f32 {
     (time_s * 1.35 + gate_index as f32 * 0.9).sin() * 0.06 * 0.45
 }
@@ -66,15 +65,6 @@ pub struct EmaMarker {
     pub gate_index: u32,
     pub world_x: f32,
     pub world_y: f32,
-    pub label: String,
-    pub is_personal_best: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectedEma {
-    pub gate_index: u32,
-    pub left_pct: f32,
-    pub top_pct: f32,
     pub label: String,
     pub is_personal_best: bool,
 }
@@ -205,7 +195,7 @@ pub fn compute_ema_markers(
             let world_y = (gate.gap_center_y + gate.gap_half_height + 0.65).min(CEILING_Y - 0.55);
             markers.push(EmaMarker {
                 gate_index,
-                world_x: gate.x,
+                world_x: gate.x + 0.42,
                 world_y,
                 label: label.clone(),
                 is_personal_best: *is_pb,
@@ -213,41 +203,6 @@ pub fn compute_ema_markers(
         }
     }
     markers
-}
-
-/// Projects active 3D *ema* plaques into percentage viewport coordinates for crisp DOM labels.
-pub fn project_ema_markers(
-    markers: &[EmaMarker],
-    rig: &CameraRig,
-    time_s: f32,
-) -> Vec<ProjectedEma> {
-    let mut out = Vec::with_capacity(markers.len());
-    for marker in markers {
-        let ndc = rig
-            .view_proj
-            .transform_point(crate::meshes::math::Vec3::new(
-                marker.world_x + ema_sway_x(time_s, marker.gate_index),
-                marker.world_y,
-                EMA_Z + 0.035,
-            ));
-        if !ndc.x.is_finite() || !ndc.y.is_finite() || !ndc.z.is_finite() {
-            continue;
-        }
-        if !(-1.05..=1.05).contains(&ndc.x)
-            || !(-1.05..=1.05).contains(&ndc.y)
-            || !(0.0..=1.0).contains(&ndc.z)
-        {
-            continue;
-        }
-        out.push(ProjectedEma {
-            gate_index: marker.gate_index,
-            left_pct: (ndc.x * 0.5 + 0.5) * 100.0,
-            top_pct: (1.0 - (ndc.y * 0.5 + 0.5)) * 100.0,
-            label: marker.label.clone(),
-            is_personal_best: marker.is_personal_best,
-        });
-    }
-    out
 }
 
 pub fn normalize_api_base(raw: &str) -> Option<String> {
@@ -646,45 +601,37 @@ mod tests {
     }
 
     #[test]
-    fn ema_sits_in_foreground_and_projection_centers_and_tracks_sway() {
+    fn ema_sits_in_foreground_and_offsets_clear_of_gate_pillars() {
         const { assert!(EMA_Z > 1.0) };
 
         let sim = Simulation::new(42, GameMode::Classic);
         let snap = sim.snapshot();
-        let mut fx = crate::renderer::effects::VisualEffects::new(false);
-        fx.reset(&snap);
-        let rig = fx.camera_rig(1280, 720);
+        assert!(!snap.gates.is_empty());
 
-        let marker = EmaMarker {
-            gate_index: 3,
-            world_x: snap.crane.x + 5.0,
-            world_y: 6.2,
-            label: "Олена • 28".to_string(),
-            is_personal_best: true,
-        };
+        let mut profile = PlayerProfile::default();
+        profile.set_name("Олена");
+        profile.all_time_best = 1;
 
-        for t in [0.0_f32, 1.16_f32, 3.49_f32] {
-            let expected_ndc = rig
-                .view_proj
-                .transform_point(crate::meshes::math::Vec3::new(
-                    marker.world_x + ema_sway_x(t, marker.gate_index),
-                    marker.world_y,
-                    EMA_Z + 0.035,
-                ));
-            let expected_left = (expected_ndc.x * 0.5 + 0.5) * 100.0;
-            let expected_top = (1.0 - (expected_ndc.y * 0.5 + 0.5)) * 100.0;
-
-            let projected = project_ema_markers(std::slice::from_ref(&marker), &rig, t);
-            assert_eq!(projected.len(), 1);
-            assert!((projected[0].left_pct - expected_left).abs() < 1e-4);
-            assert!((projected[0].top_pct - expected_top).abs() < 1e-4);
-        }
-
-        let p0 = project_ema_markers(std::slice::from_ref(&marker), &rig, 0.0);
-        let p1 = project_ema_markers(std::slice::from_ref(&marker), &rig, 1.16);
+        let markers = compute_ema_markers(
+            &snap,
+            &profile,
+            RouteKind::Endless,
+            "2026-12-23",
+            &[],
+            "Your best",
+        );
+        let marker = markers
+            .iter()
+            .find(|m| m.gate_index == 1)
+            .expect("expected ema marker on gate 1");
+        let gate = &snap.gates[0];
         assert!(
-            (p0[0].left_pct - p1[0].left_pct).abs() > 1e-3,
-            "projected ema label must sway horizontally with ema_sway_x"
+            (marker.world_x - (gate.x + 0.42)).abs() < 1e-4,
+            "ema marker should hang offset from the gate pillar"
+        );
+        assert!(
+            (ema_sway_x(0.0, marker.gate_index) - ema_sway_x(1.16, marker.gate_index)).abs() > 1e-3,
+            "ema sway must animate horizontally over time"
         );
     }
 }

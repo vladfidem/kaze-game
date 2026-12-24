@@ -1,7 +1,7 @@
 use kaze_core::WorldSnapshot;
 
 use crate::i18n::Locale;
-use crate::leaderboard::{LeaderboardEntry, LeaderboardTab, ProjectedEma};
+use crate::leaderboard::{LeaderboardEntry, LeaderboardTab};
 use crate::storage::{PlayerProfile, RouteKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +39,7 @@ pub struct HudState<'a> {
     pub leaderboard_offline: bool,
     pub leaderboard_entries: &'a [LeaderboardEntry],
     pub ema_count: usize,
-    pub projected_ema: &'a [ProjectedEma],
+    pub title_glide: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -171,7 +171,9 @@ mod web {
     pub struct HudHandle {
         doc: Document,
         root: Element,
-        ema_layer: Element,
+        title_overlay: Element,
+        title_wordmark_el: Element,
+        title_prompt_el: Element,
         score_el: Element,
         streak_wrap: Element,
         streak_label_el: Element,
@@ -236,7 +238,6 @@ mod web {
         lb_save_name_btn: Element,
         last_lb_open: Cell<bool>,
         last_lb_key: RefCell<String>,
-        last_ema_key: RefCell<String>,
         commands: Rc<RefCell<Vec<UiCommand>>>,
         modal_open_flag: Rc<Cell<bool>>,
         _closures: Vec<Closure<dyn FnMut(Event)>>,
@@ -247,7 +248,9 @@ mod web {
             let win = web_sys::window()?;
             let doc = win.document()?;
             let root = el(&doc, "kaze-hud")?;
-            let ema_layer = el(&doc, "kaze-ema-layer")?;
+            let title_overlay = el(&doc, "hud-title-overlay")?;
+            let title_wordmark_el = el(&doc, "hud-title-wordmark")?;
+            let title_prompt_el = el(&doc, "hud-title-prompt")?;
 
             let score_el = el(&doc, "hud-score")?;
             let streak_wrap = el(&doc, "hud-streak-wrap")?;
@@ -495,7 +498,9 @@ mod web {
             Some(Self {
                 doc,
                 root,
-                ema_layer,
+                title_overlay,
+                title_wordmark_el,
+                title_prompt_el,
                 score_el,
                 streak_wrap,
                 streak_label_el,
@@ -560,7 +565,6 @@ mod web {
                 lb_save_name_btn,
                 last_lb_open: Cell::new(false),
                 last_lb_key: RefCell::new(String::new()),
-                last_ema_key: RefCell::new(String::new()),
                 commands,
                 modal_open_flag,
                 _closures: closures,
@@ -578,38 +582,6 @@ mod web {
 
         pub fn persist_locale(&self, locale: Locale) {
             save_locale(locale);
-        }
-
-        fn sync_ema_dom(&self, projected: &[ProjectedEma]) {
-            let mut key = String::with_capacity(projected.len() * 32);
-            for item in projected {
-                key.push_str(&format!(
-                    "{}:{:.1}:{:.1}:{}:{};",
-                    item.gate_index, item.left_pct, item.top_pct, item.is_personal_best, item.label
-                ));
-            }
-            if *self.last_ema_key.borrow() == key {
-                return;
-            }
-            *self.last_ema_key.borrow_mut() = key;
-            self.ema_layer.set_inner_html("");
-            for item in projected {
-                let Ok(tag) = self.doc.create_element("div") else {
-                    continue;
-                };
-                let cls = if item.is_personal_best {
-                    "ema-tag ema-tag-self"
-                } else {
-                    "ema-tag"
-                };
-                let _ = tag.set_attribute("class", cls);
-                let _ = tag.set_attribute(
-                    "style",
-                    &format!("left: {:.2}%; top: {:.2}%;", item.left_pct, item.top_pct),
-                );
-                tag.set_text_content(Some(&item.label));
-                let _ = self.ema_layer.append_child(&tag);
-            }
         }
 
         fn sync_leaderboard_rows(&self, entries: &[LeaderboardEntry], tab: LeaderboardTab) {
@@ -775,12 +747,17 @@ mod web {
             set_attr(&self.root, "data-daily-best", &daily_best.to_string());
             set_attr(&self.root, "data-ema-count", &state.ema_count.to_string());
 
-            let is_night = snapshot.day_phase == kaze_core::DayPhase::LanternFestival;
             set_attr(
                 &self.root,
-                "data-phase",
-                if is_night { "night" } else { "day" },
+                "data-title-glide",
+                if state.title_glide { "true" } else { "false" },
             );
+            set_attr(&self.root, "data-phase", snapshot.day_phase.as_str());
+            set_text(&self.title_wordmark_el, s.title);
+            set_text(&self.title_prompt_el, s.title_prompt);
+            let show_title =
+                state.title_glide && !state.paused && !state.leaderboard_open && snapshot.active;
+            set_hidden(&self.title_overlay, !show_title);
 
             set_text(&self.score_el, &snapshot.score.to_string());
             set_text(&self.streak_label_el, s.streak_label);
@@ -962,12 +939,6 @@ mod web {
             }
             self.last_lb_open.set(state.leaderboard_open);
             set_hidden(&self.lb_overlay, !state.leaderboard_open);
-
-            let show_ema = !state.paused && !state.leaderboard_open && snapshot.active;
-            set_hidden(&self.ema_layer, !show_ema);
-            if show_ema {
-                self.sync_ema_dom(state.projected_ema);
-            }
         }
     }
 }

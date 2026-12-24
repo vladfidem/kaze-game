@@ -2,20 +2,29 @@ pub mod math;
 
 use bytemuck::{Pod, Zeroable};
 use kaze_core::{
-    WorldSnapshot, CEILING_Y, CRANE_VISUAL_HALF_H, CRANE_VISUAL_HALF_W, GATE_PILLAR_HALF_W,
-    LANTERN_RADIUS, WATER_Y,
+    CraneSnapshot, WorldSnapshot, CEILING_Y, CRANE_VISUAL_HALF_H, CRANE_VISUAL_HALF_W,
+    GATE_PILLAR_HALF_W, LANTERN_RADIUS, WATER_Y,
 };
 
 use self::math::Vec3;
 use crate::leaderboard::{ema_sway_x, EmaMarker, EMA_Z};
 use crate::renderer::effects::{CameraRig, VisualEffects};
 use crate::renderer::palette::{
-    hex_to_srgb_rgb, srgb_rgb_to_color, wet_paper_rgb, DioramaPalette, EMA_CEDAR, SUMI_INK,
-    WASHI_SURFACE,
+    celestial_state, hex_to_srgb_rgb, srgb_rgb_to_color, wet_paper_rgb, DioramaPalette, EMA_CEDAR,
+    SUMI_INK, WASHI_SURFACE,
 };
 
+// Procedural WGSL material IDs encoded in `Vertex3D::material[2]`.
+pub const MAT_DEFAULT: f32 = 0.0;
+pub const MAT_WOOD: f32 = 1.0;
+pub const MAT_STONE: f32 = 2.0;
+pub const MAT_TERRAIN: f32 = 3.0;
+pub const MAT_FOLIAGE: f32 = 4.0;
+pub const MAT_PAPER: f32 = 5.0;
+pub const MAT_WATER: f32 = 6.0;
+
 /// 3D diorama vertex layout shared between `meshes` and `diorama.wgsl`.
-/// `material = [emissive, fog_weight, is_water, wetness]`.
+/// `material = [emissive, fog_weight, mat_id, wetness]`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct Vertex3D {
@@ -38,21 +47,58 @@ impl Vertex3D {
     };
 }
 
-/// Separated opaque and translucent vertex buffers for proper depth-sorted rendering.
+/// 3D textured *ema* plaque front-face vertex layout shared with `ema_plaque.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct EmaVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub fog_weight: f32,
+}
+
+impl EmaVertex {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<EmaVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+            3 => Float32
+        ],
+    };
+}
+
+#[derive(Debug, Clone)]
+pub struct EmaDrawItem {
+    pub label: String,
+    pub is_personal_best: bool,
+    pub vertices: [EmaVertex; 6],
+}
+
+/// Separated opaque, planar-water, translucent, and textured *ema* buffers.
 #[derive(Debug, Default)]
 pub struct SceneMesh {
     pub opaque: Vec<Vertex3D>,
+    pub water: Vec<Vertex3D>,
     pub translucent: Vec<Vertex3D>,
+    pub ema_faces: Vec<EmaDrawItem>,
 }
 
 impl SceneMesh {
     pub fn clear(&mut self) {
         self.opaque.clear();
+        self.water.clear();
         self.translucent.clear();
+        self.ema_faces.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.opaque.is_empty() && self.translucent.is_empty()
+        self.opaque.is_empty()
+            && self.water.is_empty()
+            && self.translucent.is_empty()
+            && self.ema_faces.is_empty()
     }
 }
 
@@ -696,6 +742,137 @@ impl<'a> MeshWriter<'a> {
         }
     }
 
+    /// Flat XY concentric ring for expanding golden clean-pass air rings.
+    #[allow(clippy::too_many_arguments)]
+    fn ring_xy(
+        &mut self,
+        center: Vec3,
+        r_inner: f32,
+        r_outer: f32,
+        segments: usize,
+        color: [f32; 4],
+        material: [f32; 4],
+    ) {
+        let step = std::f32::consts::TAU / segments as f32;
+        let n = Vec3::Z;
+        for i in 0..segments {
+            let a0 = i as f32 * step;
+            let a1 = (i + 1) as f32 * step;
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            let p0 = Vec3::new(center.x + c0 * r_inner, center.y + s0 * r_inner, center.z);
+            let p1 = Vec3::new(center.x + c0 * r_outer, center.y + s0 * r_outer, center.z);
+            let p2 = Vec3::new(center.x + c1 * r_outer, center.y + s1 * r_outer, center.z);
+            let p3 = Vec3::new(center.x + c1 * r_inner, center.y + s1 * r_inner, center.z);
+            self.tri_n(p0, p1, p2, n, color, material);
+            self.tri_n(p0, p2, p3, n, color, material);
+        }
+    }
+
+    /// Layered Japanese cedar (*sugi*) or pine (*matsu*) conifer tree grounded at `base.y`.
+    #[allow(clippy::too_many_arguments)]
+    fn conifer_tree(
+        &mut self,
+        base: Vec3,
+        height: f32,
+        radius: f32,
+        tiers: usize,
+        trunk_c: [f32; 4],
+        foliage_dark: [f32; 4],
+        foliage_light: [f32; 4],
+        fog_weight: f32,
+    ) {
+        let trunk_top = Vec3::new(base.x, base.y + height * 0.42, base.z);
+        self.smooth_prism_segment(
+            base,
+            trunk_top,
+            radius * 0.14,
+            radius * 0.08,
+            6,
+            trunk_c,
+            [0.0, fog_weight, MAT_WOOD, 0.0],
+        );
+
+        let crown_start_y = base.y + height * 0.24;
+        let crown_span = height * 0.76;
+        let tier_count = tiers.max(2);
+        for t in 0..tier_count {
+            let frac = t as f32 / tier_count as f32;
+            let y0 = crown_start_y + crown_span * frac * 0.80;
+            let y1 = crown_start_y + crown_span * (frac * 0.78 + 0.42).min(1.0);
+            let r0 = radius * (1.0 - frac * 0.56);
+            let r1 = if t + 1 == tier_count {
+                0.02
+            } else {
+                radius * (1.0 - frac * 0.62) * 0.18
+            };
+            let tier_c = Self::lerp_col(foliage_dark, foliage_light, frac);
+            self.smooth_prism_segment(
+                Vec3::new(base.x, y0, base.z),
+                Vec3::new(base.x, y1, base.z),
+                r0,
+                r1,
+                7,
+                tier_c,
+                [0.0, fog_weight, MAT_FOLIAGE, 0.0],
+            );
+        }
+    }
+
+    /// Small Japanese stone lantern (*tōrō*) flanking shrine terraces.
+    fn stone_lantern(
+        &mut self,
+        base: Vec3,
+        scale: f32,
+        stone_c: [f32; 4],
+        glow_c: [f32; 4],
+        lantern_glow: f32,
+        fog_weight: f32,
+    ) {
+        let smat = [0.0, fog_weight, MAT_STONE, 0.0];
+        let p = base;
+        self.box_3d(
+            Vec3::new(p.x - 0.18 * scale, p.y - 0.05, p.z - 0.18 * scale),
+            Vec3::new(p.x + 0.18 * scale, p.y + 0.14 * scale, p.z + 0.18 * scale),
+            stone_c,
+            smat,
+        );
+        self.smooth_prism_segment(
+            Vec3::new(p.x, p.y + 0.14 * scale, p.z),
+            Vec3::new(p.x, p.y + 0.52 * scale, p.z),
+            0.09 * scale,
+            0.075 * scale,
+            6,
+            stone_c,
+            smat,
+        );
+        // Firebox (*hibukuro*).
+        let fb_y0 = p.y + 0.52 * scale;
+        let fb_y1 = p.y + 0.78 * scale;
+        self.box_3d(
+            Vec3::new(p.x - 0.13 * scale, fb_y0, p.z - 0.13 * scale),
+            Vec3::new(p.x + 0.13 * scale, fb_y1, p.z + 0.13 * scale),
+            glow_c,
+            [
+                (0.28 + lantern_glow * 0.72).min(1.0),
+                fog_weight * 0.6,
+                MAT_PAPER,
+                0.0,
+            ],
+        );
+        // Pyramid roof (*kasa*).
+        self.pagoda_roof(
+            Vec3::new(p.x, fb_y1 - 0.02 * scale, p.z),
+            0.05 * scale,
+            0.05 * scale,
+            0.28 * scale,
+            0.28 * scale,
+            0.20 * scale,
+            stone_c,
+            smat,
+        );
+    }
+
     /// Flared pagoda roof tier with upturned corners.
     #[allow(clippy::too_many_arguments)]
     fn pagoda_roof(
@@ -749,17 +926,17 @@ pub fn build_diorama_mesh(
     let vis_max_x = rig.anchor_x + rig.visible_half_w * 2.4 + 10.0;
 
     // ---------------------------------------------------------------------
-    // LAYER 1 (z = -18..-11): Sky gradient backdrop, celestial disc, Fuji/mountains, clouds
+    // LAYER 1 (z = -18..-11): Sky gradient backdrop, celestial sun/moon, stars, Fuji, flocks, clouds
     // ---------------------------------------------------------------------
-    build_layer1_sky_and_mountains(snapshot, &pal, time_s, rig, is_srgb, mesh);
+    build_layer1_sky_and_mountains(snapshot, fx, &pal, time_s, rig, is_srgb, mesh);
 
     // ---------------------------------------------------------------------
-    // LAYER 2 (z = -8..-4): Midground cedar hills, tiered pagodas, shrine roofs, valley fog
+    // LAYER 2 (z = -10.4..-4.4): Continuous forested valley, cedar/pine clusters, pagodas, tōrō
     // ---------------------------------------------------------------------
-    build_layer2_midground(snapshot, &pal, time_s, rig, is_srgb, mesh);
+    build_layer2_midground(snapshot, fx, &pal, time_s, rig, is_srgb, mesh);
 
     // ---------------------------------------------------------------------
-    // LAYER 4 (y = 0.0, z = -16..+4): Pond water plane & expanding skim ripples
+    // LAYER 4 (y = 0.0, z = -16.2..+22): Planar-reflective pond water plane & skim ripples
     // ---------------------------------------------------------------------
     build_layer4_water(fx, &pal, vis_min_x, vis_max_x, is_srgb, mesh);
 
@@ -808,8 +985,8 @@ fn build_ema_markers(
         1.0,
     );
     let cord_c = op.col(pal.torii, 1.0);
-    let mat = [0.06, 0.14, 0.0, 0.0];
-    let mat_cord = [0.12, 0.10, 0.0, 0.0];
+    let mat = [0.06, 0.14, MAT_WOOD, 0.0];
+    let mat_cord = [0.12, 0.10, MAT_WOOD, 0.0];
 
     for marker in markers {
         let cx = marker.world_x + ema_sway_x(time_s, marker.gate_index);
@@ -893,11 +1070,48 @@ fn build_ema_markers(
                 mat_cord,
             );
         }
+
+        // Textured cedar face quad inset cleanly inside bevels with upright UVs.
+        let z_tex = z_f + 0.008;
+        let hw_in = hw - 0.05;
+        let y_bot_in = y_bot + 0.05;
+        let y_eave_in = y_eave - 0.03;
+        let n_front = [0.0, 0.0, 1.0];
+        let v_bl = EmaVertex {
+            pos: [cx - hw_in, y_bot_in, z_tex],
+            normal: n_front,
+            uv: [0.0, 1.0],
+            fog_weight: 0.14,
+        };
+        let v_br = EmaVertex {
+            pos: [cx + hw_in, y_bot_in, z_tex],
+            normal: n_front,
+            uv: [1.0, 1.0],
+            fog_weight: 0.14,
+        };
+        let v_er = EmaVertex {
+            pos: [cx + hw_in, y_eave_in, z_tex],
+            normal: n_front,
+            uv: [1.0, 0.0],
+            fog_weight: 0.14,
+        };
+        let v_el = EmaVertex {
+            pos: [cx - hw_in, y_eave_in, z_tex],
+            normal: n_front,
+            uv: [0.0, 0.0],
+            fog_weight: 0.14,
+        };
+        mesh.ema_faces.push(EmaDrawItem {
+            label: marker.label.clone(),
+            is_personal_best: marker.is_personal_best,
+            vertices: [v_bl, v_br, v_er, v_bl, v_er, v_el],
+        });
     }
 }
 
 fn build_layer1_sky_and_mountains(
     snapshot: &WorldSnapshot,
+    fx: &VisualEffects,
     pal: &DioramaPalette,
     time_s: f32,
     rig: &CameraRig,
@@ -905,6 +1119,7 @@ fn build_layer1_sky_and_mountains(
     mesh: &mut SceneMesh,
 ) {
     let mut op = MeshWriter::new(&mut mesh.opaque, is_srgb);
+    let scroll_x = snapshot.crane.x + fx.parallax_x_offset;
     let bg_z = -18.0;
     let span_x = rig.visible_half_w * 3.8 + 26.0;
     let x0 = rig.anchor_x - span_x;
@@ -920,7 +1135,7 @@ fn build_layer1_sky_and_mountains(
         Vec3::new(x0, 26.0, bg_z),
         sky_hor_c,
         sky_top_c,
-        [1.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, MAT_DEFAULT, 0.0],
     );
 
     // Distant Mt. Fuji — seamless concave volcanic cone with flush scalloped snow cap.
@@ -936,8 +1151,8 @@ fn build_layer1_sky_and_mountains(
         1.0,
     );
 
-    // Slow parallax anchored to crane.x.
-    let para_far = snapshot.crane.x * 0.08;
+    // Slow parallax anchored to scroll_x for seamless title->run handoff.
+    let para_far = scroll_x * 0.08;
     let fuji_span = 48.0;
     let fuji_base = (((rig.anchor_x + para_far) / fuji_span).round()) * fuji_span - para_far;
     for offset in [-1.0, 0.0, 1.0] {
@@ -945,8 +1160,8 @@ fn build_layer1_sky_and_mountains(
         let z_fuji = -16.4;
         let y_base = -0.8;
         let y_top = 10.4;
-        let body_mat = [0.10, 0.52, 0.0, 0.0];
-        let snow_mat = [0.22, 0.36, 0.0, 0.0];
+        let body_mat = [0.10, 0.52, MAT_TERRAIN, 0.0];
+        let snow_mat = [0.22, 0.36, MAT_TERRAIN, 0.0];
 
         // Multi-segment smooth concave Mt. Fuji profile with interpolated vertex normals.
         let cols = 18usize;
@@ -1058,7 +1273,7 @@ fn build_layer1_sky_and_mountains(
     }
 
     // Layered rolling misty mountain range with smooth ukiyo-e ridge curves (z = -14..-11.6).
-    let para_mid = snapshot.crane.x * 0.16;
+    let para_mid = scroll_x * 0.16;
     let range_span = 11.5;
     let r_start = ((x0 + para_mid) / range_span).floor() as i32 - 1;
     let r_end = ((x1 + para_mid) / range_span).ceil() as i32 + 1;
@@ -1077,37 +1292,152 @@ fn build_layer1_sky_and_mountains(
             14,
             mtn_mid_c,
             mtn_far_c,
-            [0.10, 0.52, 0.0, 0.0],
+            [0.10, 0.52, MAT_TERRAIN, 0.0],
         );
     }
 
-    // Soft celestial disc + translucent halo + drifting layered clouds.
+    // Living celestial bodies, twinkling stars, V-formation bird flocks & drifting clouds.
+    let cel = celestial_state(fx.phase_progress());
     let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
-    let sun_pos = Vec3::new(rig.anchor_x + 7.2, 8.6, -17.2);
-    let halo_outer = tr.col(pal.light, 0.0);
-    let halo_inner = tr.col(pal.light, 0.24 + pal.night_factor * 0.10);
-    tr.disc_xy(
-        sun_pos,
-        4.4,
-        4.4,
-        18,
-        halo_inner,
-        halo_outer,
-        [1.0, 0.0, 0.0, 0.0],
-    );
-    let disc_col = tr.col(pal.light, 0.88);
-    tr.disc_xy(
-        Vec3::new(sun_pos.x, sun_pos.y, -17.0),
-        1.45,
-        1.45,
-        20,
-        disc_col,
-        disc_col,
-        [1.0, 0.0, 0.0, 0.0],
-    );
+
+    // Subtle twinkling starfield in upper sky during dusk/night/early dawn.
+    if cel.star_visibility > 0.02 {
+        let star_para = scroll_x * 0.03;
+        let star_tile = 28.0;
+        let s_start = ((x0 + star_para) / star_tile).floor() as i32;
+        let s_end = ((x1 + star_para) / star_tile).ceil() as i32;
+        let star_rgb = [0.99, 0.96, 0.88];
+        for tile in s_start..=s_end {
+            let base_x = tile as f32 * star_tile - star_para;
+            for i in 0..14usize {
+                let h1 = ((i * 73 + tile.unsigned_abs() as usize * 31) % 97) as f32 / 97.0;
+                let h2 = ((i * 41 + tile.unsigned_abs() as usize * 17) % 89) as f32 / 89.0;
+                let sx = base_x + h1 * star_tile;
+                let sy = 5.4 + h2 * 8.2;
+                let twinkle = 0.55 + 0.45 * (time_s * (1.8 + h1 * 1.9) + i as f32 * 1.7).sin();
+                let alpha = cel.star_visibility * twinkle * (0.48 + h2 * 0.42);
+                let r = 0.075 + h1 * 0.065;
+                tr.disc_xy(
+                    Vec3::new(sx, sy, -17.6),
+                    r,
+                    r,
+                    6,
+                    tr.col(star_rgb, alpha),
+                    tr.col(star_rgb, 0.0),
+                    [1.0, 0.0, MAT_DEFAULT, 0.0],
+                );
+            }
+        }
+    }
+
+    // Warm sun arc & soft glow.
+    if cel.sun_alpha > 0.02 {
+        let sun_pos = Vec3::new(
+            rig.anchor_x + cel.sun_offset[0] * 11.5,
+            2.6 + cel.sun_offset[1] * 7.4,
+            -17.2,
+        );
+        let halo_inner = tr.col(
+            pal.light,
+            (0.28 + cel.god_ray_strength * 0.14) * cel.sun_alpha,
+        );
+        let halo_outer = tr.col(pal.light, 0.0);
+        tr.disc_xy(
+            sun_pos,
+            4.8,
+            4.8,
+            20,
+            halo_inner,
+            halo_outer,
+            [1.0, 0.0, MAT_DEFAULT, 0.0],
+        );
+        let disc_col = tr.col(pal.light, 0.90 * cel.sun_alpha);
+        tr.disc_xy(
+            Vec3::new(sun_pos.x, sun_pos.y, -17.0),
+            1.42,
+            1.42,
+            22,
+            disc_col,
+            disc_col,
+            [1.0, 0.0, MAT_DEFAULT, 0.0],
+        );
+    }
+
+    // Pale warm-ivory moon arc & soft halo.
+    if cel.moon_alpha > 0.02 {
+        let moon_rgb = [0.97, 0.95, 0.89];
+        let moon_pos = Vec3::new(
+            rig.anchor_x + cel.moon_offset[0] * 10.5,
+            2.8 + cel.moon_offset[1] * 7.2,
+            -17.2,
+        );
+        let halo_inner = tr.col(moon_rgb, 0.30 * cel.moon_alpha);
+        let halo_outer = tr.col(moon_rgb, 0.0);
+        tr.disc_xy(
+            moon_pos,
+            3.8,
+            3.8,
+            18,
+            halo_inner,
+            halo_outer,
+            [1.0, 0.0, MAT_DEFAULT, 0.0],
+        );
+        let disc_col = tr.col(moon_rgb, 0.92 * cel.moon_alpha);
+        tr.disc_xy(
+            Vec3::new(moon_pos.x, moon_pos.y, -17.0),
+            1.08,
+            1.08,
+            20,
+            disc_col,
+            disc_col,
+            [1.0, 0.0, MAT_DEFAULT, 0.0],
+        );
+    }
+
+    // Distant V-formation bird flocks gently gliding/flapping across the valley horizon.
+    let flock_rgb = [
+        pal.pagoda_roof[0] * 0.65,
+        pal.pagoda_roof[1] * 0.65,
+        pal.pagoda_roof[2] * 0.65,
+    ];
+    let flock_col = tr.col(flock_rgb, (0.58 - pal.night_factor * 0.32).max(0.18));
+    let flock_span = 36.0;
+    let flock_para = scroll_x * 0.14 - time_s * 0.62;
+    let f_start = ((x0 + flock_para) / flock_span).floor() as i32;
+    let f_end = ((x1 + flock_para) / flock_span).ceil() as i32;
+    for f_idx in f_start..=f_end {
+        let fx_base = f_idx as f32 * flock_span - flock_para;
+        let fy_base = 6.2 + (f_idx.abs() % 3) as f32 * 1.15;
+        let fz = -14.2;
+        let count = 5usize;
+        for b in 0..count {
+            let slot = b as f32 - 2.0;
+            let bx = fx_base - slot.abs() * 0.58;
+            let by = fy_base + slot * 0.24 + (time_s * 0.8 + b as f32).sin() * 0.08;
+            let flap = (time_s * 4.4 + b as f32 * 1.1 + f_idx as f32).sin() * 0.10;
+            let tip_l = Vec3::new(bx - 0.22, by + 0.09 + flap, fz);
+            let tip_r = Vec3::new(bx + 0.22, by + 0.09 + flap, fz);
+            let center = Vec3::new(bx, by, fz);
+            let keel = Vec3::new(bx, by - 0.055, fz);
+            tr.tri(
+                center,
+                tip_l,
+                keel,
+                flock_col,
+                [0.4, 0.45, MAT_DEFAULT, 0.0],
+            );
+            tr.tri(
+                center,
+                keel,
+                tip_r,
+                flock_col,
+                [0.4, 0.45, MAT_DEFAULT, 0.0],
+            );
+        }
+    }
 
     // Drifting soft cloud ribbons across Layer 1.
-    let cloud_para = snapshot.crane.x * 0.12 + time_s * 0.18;
+    let cloud_para = scroll_x * 0.12 + time_s * 0.18;
     let cloud_span = 14.0;
     let c_start = ((x0 + cloud_para) / cloud_span).floor() as i32 - 1;
     let c_end = ((x1 + cloud_para) / cloud_span).ceil() as i32 + 1;
@@ -1124,7 +1454,7 @@ fn build_layer1_sky_and_mountains(
             12,
             cloud_col,
             tr.col(pal.cloud, 0.0),
-            [0.85, 0.15, 0.0, 0.0],
+            [0.85, 0.15, MAT_DEFAULT, 0.0],
         );
         tr.disc_xy(
             Vec3::new(cx + w * 0.35, cy + 0.36, cz + 0.05),
@@ -1133,65 +1463,141 @@ fn build_layer1_sky_and_mountains(
             10,
             cloud_col,
             tr.col(pal.cloud, 0.0),
-            [0.85, 0.15, 0.0, 0.0],
+            [0.85, 0.15, MAT_DEFAULT, 0.0],
         );
     }
 }
 
 fn build_layer2_midground(
     snapshot: &WorldSnapshot,
+    fx: &VisualEffects,
     pal: &DioramaPalette,
     time_s: f32,
     rig: &CameraRig,
     is_srgb: bool,
     mesh: &mut SceneMesh,
 ) {
+    let scroll_x = snapshot.crane.x + fx.parallax_x_offset;
     let span_x = rig.visible_half_w * 2.8 + 14.0;
     let x0 = rig.anchor_x - span_x;
     let x1 = rig.anchor_x + span_x;
 
     let mut op = MeshWriter::new(&mut mesh.opaque, is_srgb);
     let hill_c = op.col(pal.hillside, 1.0);
+    let hill_shade_c = op.col(
+        [
+            pal.hillside[0] * 0.88,
+            pal.hillside[1] * 0.90,
+            pal.hillside[2] * 0.92,
+        ],
+        1.0,
+    );
+    let shoreline_c = op.col(
+        [
+            pal.hillside[0] * 0.78,
+            pal.hillside[1] * 0.84,
+            pal.hillside[2] * 0.76,
+        ],
+        1.0,
+    );
+    let trunk_c = op.col(
+        [
+            pal.cedar[0] * 0.56,
+            pal.cedar[1] * 0.48,
+            pal.cedar[2] * 0.42,
+        ],
+        1.0,
+    );
+    let sugi_dark_c = op.col(pal.pine_fg, 1.0);
+    let sugi_light_c = op.col(pal.bamboo, 1.0);
+    let matsu_light_c = op.col(pal.bamboo_leaf, 1.0);
     let wall_c = op.col(pal.pagoda_wall, 1.0);
     let roof_c = op.col(pal.pagoda_roof, 1.0);
     let torii_c = op.col(pal.torii_shadow, 1.0);
     let stone_c = op.col(pal.stone, 1.0);
     let window_c = op.col(pal.light, 1.0);
 
-    // Cedar hills & smooth terraced slopes kept cleanly behind pagodas/shrines (z = -9.6..-8.9).
-    let hill_shade_c = op.col(
-        [
-            pal.hillside[0] * 0.90,
-            pal.hillside[1] * 0.92,
-            pal.hillside[2] * 0.94,
-        ],
-        1.0,
-    );
-    let para_hill = snapshot.crane.x * 0.34;
+    // Continuous back rolling hills (z = -10.4..-9.4).
+    let para_hill = scroll_x * 0.34;
     let hill_span = 9.8;
     let h_start = ((x0 + para_hill) / hill_span).floor() as i32 - 1;
     let h_end = ((x1 + para_hill) / hill_span).ceil() as i32 + 1;
     for idx in h_start..=h_end {
         let bx = idx as f32 * hill_span - para_hill;
-        let peak_h = 2.0 + ((idx.abs() * 23) % 8) as f32 * 0.30;
-        let z_plane = -9.6 + (idx.abs() % 2) as f32 * 0.65;
+        let peak_h = 2.2 + ((idx.abs() * 23) % 8) as f32 * 0.30;
+        let z_plane = -10.2 + (idx.abs() % 2) as f32 * 0.65;
         let skew = 0.82 + ((idx.abs() * 13) % 5) as f32 * 0.09;
         op.rolling_ridge(
-            bx - 2.6,
-            bx + hill_span + 2.6,
-            -0.35,
+            bx - 2.8,
+            bx + hill_span + 2.8,
+            -0.45,
             z_plane,
-            peak_h + 0.35,
+            peak_h + 0.45,
             skew,
             14,
             hill_c,
             hill_shade_c,
-            [0.0, 0.36, 0.0, 0.0],
+            [0.0, 0.38, MAT_TERRAIN, 0.0],
         );
     }
 
-    // Tiered Japanese pagodas & shrine roofs positioned cleanly in front of midground hills.
-    let para_arch = snapshot.crane.x * 0.42;
+    // Continuous undulating mossy forested shoreline embankment grounded cleanly below WATER_Y.
+    let para_bank = scroll_x * 0.42;
+    let bank_span = 7.6;
+    let b_start = ((x0 + para_bank) / bank_span).floor() as i32 - 1;
+    let b_end = ((x1 + para_bank) / bank_span).ceil() as i32 + 1;
+    for idx in b_start..=b_end {
+        let bx = idx as f32 * bank_span - para_bank;
+        let peak_h = 0.95 + ((idx.abs() * 19) % 5) as f32 * 0.22;
+        let z_plane = -5.2 - (idx.abs() % 2) as f32 * 0.9;
+        let skew = 0.88 + ((idx.abs() * 11) % 4) as f32 * 0.08;
+        op.rolling_ridge(
+            bx - 2.4,
+            bx + bank_span + 2.4,
+            -0.45,
+            z_plane,
+            peak_h + 0.45,
+            skew,
+            10,
+            shoreline_c,
+            hill_shade_c,
+            [0.0, 0.30, MAT_TERRAIN, 0.0],
+        );
+
+        // Soft clusters of tiered Japanese cedar (*sugi*) and pine (*matsu*) trees.
+        let t1_x = bx + 1.4;
+        let t1_h = 2.6 + ((idx.abs() * 29) % 4) as f32 * 0.45;
+        let t1_light = if idx % 2 == 0 {
+            sugi_light_c
+        } else {
+            matsu_light_c
+        };
+        op.conifer_tree(
+            Vec3::new(t1_x, 0.05, -6.9 - (idx.abs() % 3) as f32 * 0.45),
+            t1_h,
+            0.78,
+            3,
+            trunk_c,
+            sugi_dark_c,
+            t1_light,
+            0.34,
+        );
+        let t2_x = bx + 4.4;
+        let t2_h = 2.2 + ((idx.abs() * 17) % 5) as f32 * 0.32;
+        op.conifer_tree(
+            Vec3::new(t2_x, 0.0, -7.4 - (idx.abs() % 2) as f32 * 0.65),
+            t2_h,
+            0.70,
+            3,
+            trunk_c,
+            sugi_dark_c,
+            sugi_light_c,
+            0.36,
+        );
+    }
+
+    // Tiered Japanese pagodas & shrine pavilions on mossy stone terraces flanked by cedars & tōrō.
+    let para_arch = para_bank;
     let arch_span = 18.0;
     let a_start = ((x0 + para_arch) / arch_span).floor() as i32 - 1;
     let a_end = ((x1 + para_arch) / arch_span).ceil() as i32 + 1;
@@ -1199,14 +1605,51 @@ fn build_layer2_midground(
         let bx = idx as f32 * arch_span - para_arch;
         let z = -5.6 - (idx.abs() % 2) as f32 * 0.5;
         if idx % 2 == 0 {
-            // Stone terrace foundation grounded down past pond level (never floating!).
             let y = 1.1;
             op.box_3d(
-                Vec3::new(bx - 1.18, -0.35, z - 1.05),
-                Vec3::new(bx + 1.18, y + 0.02, z + 1.05),
+                Vec3::new(bx - 1.48, -0.42, z - 1.15),
+                Vec3::new(bx + 1.48, y + 0.02, z + 1.15),
                 stone_c,
-                [0.0, 0.30, 0.0, 0.0],
+                [0.0, 0.30, MAT_STONE, 0.0],
             );
+            // Flanking cedar trees & tōrō stone lanterns.
+            op.conifer_tree(
+                Vec3::new(bx - 2.15, -0.1, z - 0.35),
+                3.4,
+                0.86,
+                4,
+                trunk_c,
+                sugi_dark_c,
+                sugi_light_c,
+                0.30,
+            );
+            op.conifer_tree(
+                Vec3::new(bx + 2.25, -0.1, z - 0.45),
+                3.0,
+                0.80,
+                3,
+                trunk_c,
+                sugi_dark_c,
+                matsu_light_c,
+                0.30,
+            );
+            op.stone_lantern(
+                Vec3::new(bx - 1.18, y + 0.02, z + 0.85),
+                0.85,
+                stone_c,
+                window_c,
+                pal.lantern_glow,
+                0.28,
+            );
+            op.stone_lantern(
+                Vec3::new(bx + 1.18, y + 0.02, z + 0.85),
+                0.85,
+                stone_c,
+                window_c,
+                pal.lantern_glow,
+                0.28,
+            );
+
             // 3-tier Japanese pagoda with upturned overhanging eaves & sōrin spire.
             let tiers = 3;
             let mut cur_y = y;
@@ -1218,23 +1661,21 @@ fn build_layer2_midground(
                     Vec3::new(bx - w, cur_y, z - w),
                     Vec3::new(bx + w, cur_y + h, z + w),
                     wall_c,
-                    [0.0, 0.28, 0.0, 0.0],
+                    [0.0, 0.28, MAT_WOOD, 0.0],
                 );
-                // Soft lit shoji window at dusk/night.
                 if pal.night_factor > 0.10 {
                     op.box_3d(
                         Vec3::new(bx - w * 0.42, cur_y + h * 0.25, z + w + 0.01),
                         Vec3::new(bx + w * 0.42, cur_y + h * 0.72, z + w + 0.04),
                         window_c,
-                        [0.85 * pal.night_factor, 0.20, 0.0, 0.0],
+                        [0.85 * pal.night_factor, 0.20, MAT_PAPER, 0.0],
                     );
                 }
-                // Red railing accent on lower tier.
                 op.box_3d(
                     Vec3::new(bx - w * 1.18, cur_y, z - w * 1.18),
                     Vec3::new(bx + w * 1.18, cur_y + 0.14, z + w * 1.18),
                     torii_c,
-                    [0.0, 0.28, 0.0, 0.0],
+                    [0.0, 0.28, MAT_WOOD, 0.0],
                 );
                 op.pagoda_roof(
                     Vec3::new(bx, cur_y + h - 0.06, z),
@@ -1244,11 +1685,10 @@ fn build_layer2_midground(
                     w * 1.72,
                     0.44 * s,
                     roof_c,
-                    [0.0, 0.28, 0.0, 0.0],
+                    [0.0, 0.28, MAT_WOOD, 0.0],
                 );
                 cur_y += h + 0.24 * s;
             }
-            // Roof spire (sōrin).
             op.smooth_prism_segment(
                 Vec3::new(bx, cur_y, z),
                 Vec3::new(bx, cur_y + 1.05, z),
@@ -1256,28 +1696,45 @@ fn build_layer2_midground(
                 0.02,
                 16,
                 roof_c,
-                [0.0, 0.28, 0.0, 0.0],
+                [0.0, 0.28, MAT_WOOD, 0.0],
             );
         } else {
-            // Smaller hillside shrine pavilion with stone foundation grounded to water.
             let y = 0.9;
             op.box_3d(
-                Vec3::new(bx - 1.42, -0.35, z - 0.96),
-                Vec3::new(bx + 1.42, y + 0.04, z + 0.96),
+                Vec3::new(bx - 1.56, -0.42, z - 1.02),
+                Vec3::new(bx + 1.56, y + 0.04, z + 1.02),
                 stone_c,
-                [0.0, 0.30, 0.0, 0.0],
+                [0.0, 0.30, MAT_STONE, 0.0],
+            );
+            op.conifer_tree(
+                Vec3::new(bx - 2.35, -0.1, z - 0.25),
+                2.8,
+                0.78,
+                3,
+                trunk_c,
+                sugi_dark_c,
+                matsu_light_c,
+                0.30,
+            );
+            op.stone_lantern(
+                Vec3::new(bx + 1.24, y + 0.04, z + 0.72),
+                0.78,
+                stone_c,
+                window_c,
+                pal.lantern_glow,
+                0.28,
             );
             op.box_3d(
                 Vec3::new(bx - 1.15, y, z - 0.8),
                 Vec3::new(bx + 1.15, y + 0.95, z + 0.8),
                 wall_c,
-                [0.0, 0.30, 0.0, 0.0],
+                [0.0, 0.30, MAT_WOOD, 0.0],
             );
             op.box_3d(
                 Vec3::new(bx - 0.9, y + 0.85, z + 0.8),
                 Vec3::new(bx + 0.9, y + 1.02, z + 0.88),
                 torii_c,
-                [0.0, 0.30, 0.0, 0.0],
+                [0.0, 0.30, MAT_WOOD, 0.0],
             );
             op.pagoda_roof(
                 Vec3::new(bx, y + 0.88, z),
@@ -1287,7 +1744,7 @@ fn build_layer2_midground(
                 1.25,
                 0.68,
                 roof_c,
-                [0.0, 0.30, 0.0, 0.0],
+                [0.0, 0.30, MAT_WOOD, 0.0],
             );
         }
     }
@@ -1304,7 +1761,7 @@ fn build_layer2_midground(
         Vec3::new(x0, 2.7 + drift * 0.15, -5.0),
         fog_low,
         fog_high,
-        [0.75, 0.10, 0.0, 0.0],
+        [0.75, 0.10, MAT_DEFAULT, 0.0],
     );
     tr.quad_grad_y(
         Vec3::new(x0 + drift, 0.0, -8.5),
@@ -1313,7 +1770,7 @@ fn build_layer2_midground(
         Vec3::new(x0 + drift, 3.8, -8.5),
         tr.col(pal.fog, 0.28),
         fog_high,
-        [0.75, 0.10, 0.0, 0.0],
+        [0.75, 0.10, MAT_DEFAULT, 0.0],
     );
 }
 
@@ -1325,50 +1782,49 @@ fn build_layer4_water(
     is_srgb: bool,
     mesh: &mut SceneMesh,
 ) {
-    let op = MeshWriter::new(&mut mesh.opaque, is_srgb);
-    let shallow_c = op.col(pal.water_shallow, 1.0);
-    let deep_c = op.col(pal.water_deep, 1.0);
+    let w_writer = MeshWriter::new(&mut mesh.water, is_srgb);
+    let shallow_c = w_writer.col(pal.water_shallow, 1.0);
+    let deep_c = w_writer.col(pal.water_deep, 1.0);
 
-    // 3D pond plane with gentle shallow-to-deep depth gradient (`is_water = 1.0`).
-    // Extended generously forward in +Z so mobile portrait views never show a bottom cutoff.
+    // Planar-reflective pond plane pushed into `mesh.water` (excluded from reflection pass).
     let n = Vec3::Y.to_array();
-    let mat = [0.05, 0.42, 1.0, 0.0];
+    let mat = [0.05, 0.42, MAT_WATER, 0.0];
     let p0 = Vec3::new(vis_min_x, WATER_Y, 22.0);
     let p1 = Vec3::new(vis_max_x, WATER_Y, 22.0);
     let p2 = Vec3::new(vis_max_x, WATER_Y, -16.2);
     let p3 = Vec3::new(vis_min_x, WATER_Y, -16.2);
 
-    op.out.push(Vertex3D {
+    w_writer.out.push(Vertex3D {
         pos: p0.to_array(),
         normal: n,
         color: deep_c,
         material: mat,
     });
-    op.out.push(Vertex3D {
+    w_writer.out.push(Vertex3D {
         pos: p1.to_array(),
         normal: n,
         color: deep_c,
         material: mat,
     });
-    op.out.push(Vertex3D {
+    w_writer.out.push(Vertex3D {
         pos: p2.to_array(),
         normal: n,
         color: shallow_c,
         material: mat,
     });
-    op.out.push(Vertex3D {
+    w_writer.out.push(Vertex3D {
         pos: p0.to_array(),
         normal: n,
         color: deep_c,
         material: mat,
     });
-    op.out.push(Vertex3D {
+    w_writer.out.push(Vertex3D {
         pos: p2.to_array(),
         normal: n,
         color: shallow_c,
         material: mat,
     });
-    op.out.push(Vertex3D {
+    w_writer.out.push(Vertex3D {
         pos: p3.to_array(),
         normal: n,
         color: shallow_c,
@@ -1388,7 +1844,7 @@ fn build_layer4_water(
             radius + 0.08 + t * 0.04,
             18,
             ring_c,
-            [0.85, 0.08, 0.0, 0.0],
+            [0.85, 0.08, MAT_DEFAULT, 0.0],
         );
         if t > 0.22 {
             let inner_r = radius * 0.56;
@@ -1398,7 +1854,7 @@ fn build_layer4_water(
                 inner_r + 0.055,
                 16,
                 tr.col(pal.light, alpha * 0.65),
-                [0.85, 0.08, 0.0, 0.0],
+                [0.85, 0.08, MAT_DEFAULT, 0.0],
             );
         }
     }
@@ -1438,7 +1894,15 @@ fn build_layer3_gameplay(
                 );
                 let r0 = 0.095 - 0.032 * (i as f32 / segs as f32);
                 let r1 = 0.095 - 0.032 * t;
-                op.smooth_prism_segment(cur, next, r0, r1, 16, stalk_c, [0.0, 0.14, 0.0, 0.0]);
+                op.smooth_prism_segment(
+                    cur,
+                    next,
+                    r0,
+                    r1,
+                    16,
+                    stalk_c,
+                    [0.0, 0.14, MAT_FOLIAGE, 0.0],
+                );
                 // Bamboo joint node ring.
                 op.smooth_prism_segment(
                     next.add(Vec3::new(0.0, -0.02, 0.0)),
@@ -1447,7 +1911,7 @@ fn build_layer3_gameplay(
                     r1 * 1.18,
                     16,
                     node_c,
-                    [0.0, 0.14, 0.0, 0.0],
+                    [0.0, 0.14, MAT_FOLIAGE, 0.0],
                 );
                 // Faceted leaf tufts on upper segments.
                 if i >= 3 {
@@ -1458,34 +1922,11 @@ fn build_layer3_gameplay(
                     };
                     let tip = Vec3::new(next.x + side * 0.62, next.y + 0.24, z + 0.12 * side);
                     let edge = Vec3::new(next.x + side * 0.26, next.y - 0.10, z - 0.10 * side);
-                    op.tri(next, tip, edge, node_c, [0.05, 0.14, 0.0, 0.0]);
-                    op.tri(next, edge, tip, node_c, [0.05, 0.14, 0.0, 0.0]);
+                    op.tri(next, tip, edge, node_c, [0.05, 0.14, MAT_FOLIAGE, 0.0]);
+                    op.tri(next, edge, tip, node_c, [0.05, 0.14, MAT_FOLIAGE, 0.0]);
                 }
                 cur = next;
             }
-        }
-    }
-
-    // Subtle soft mossy reflections beneath bamboo roots.
-    {
-        let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
-        for bamboo in &snapshot.bamboos {
-            if bamboo.x < vis_min_x - 2.0 || bamboo.x > vis_max_x + 2.0 {
-                continue;
-            }
-            let z = if bamboo.id % 2 == 0 { -0.55 } else { 0.48 };
-            let shimmer = (time_s * 1.4 + bamboo.id as f32 * 0.9).sin() * 0.05;
-            let refl_c = tr.col(pal.bamboo, 0.16);
-            let refl_fade = tr.col(pal.bamboo, 0.0);
-            tr.disc_xz(
-                Vec3::new(bamboo.x + shimmer, WATER_Y + 0.014, z + 0.85),
-                0.15,
-                1.05,
-                8,
-                refl_c,
-                refl_fade,
-                [0.45, 0.06, 0.0, 0.0],
-            );
         }
     }
 
@@ -1513,7 +1954,7 @@ fn build_layer3_gameplay(
             let cedar_c = op.col(pal.cedar, 1.0);
             let pool_c = op.col(pal.light, 0.96);
 
-            // Oval cedar apron & warm steaming thermal pool inset.
+            // Oval cedar apron & warm steaming thermal pool inset (stays in opaque with MAT_DEFAULT).
             op.disc_xz(
                 Vec3::new(cx, WATER_Y + 0.11, 0.0),
                 rx * 1.06,
@@ -1521,7 +1962,7 @@ fn build_layer3_gameplay(
                 16,
                 cedar_c,
                 cedar_c,
-                [0.0, 0.12, 0.0, 0.0],
+                [0.0, 0.12, MAT_WOOD, 0.0],
             );
             op.disc_xz(
                 Vec3::new(cx, WATER_Y + 0.15, 0.0),
@@ -1530,7 +1971,7 @@ fn build_layer3_gameplay(
                 16,
                 pool_c,
                 pool_c,
-                [0.35, 0.08, 1.0, 0.0],
+                [0.42, 0.08, MAT_DEFAULT, 0.0],
             );
 
             // Organic ring of rounded river-stone boulders encircling the oval pool.
@@ -1551,7 +1992,7 @@ fn build_layer3_gameplay(
                     bry,
                     brz,
                     col,
-                    [0.0, 0.12, 0.0, 0.0],
+                    [0.0, 0.12, MAT_STONE, 0.0],
                 );
             }
         }
@@ -1573,7 +2014,7 @@ fn build_layer3_gameplay(
                     12,
                     tr.col(pal.light, alpha),
                     steam_fade,
-                    [0.9, 0.08, 0.0, 0.0],
+                    [0.9, 0.08, MAT_DEFAULT, 0.0],
                 );
             }
         }
@@ -1607,7 +2048,7 @@ fn build_layer3_gameplay(
                         hw * 1.02,
                         16,
                         stone_c,
-                        [0.0, 0.14, 0.0, 0.0],
+                        [0.0, 0.14, MAT_STONE, 0.0],
                     );
                     op.smooth_prism_segment(
                         Vec3::new(gate.x, WATER_Y + 0.34, z),
@@ -1616,7 +2057,7 @@ fn build_layer3_gameplay(
                         hw * 0.78,
                         16,
                         torii_c,
-                        [0.0, 0.12, 0.0, 0.0],
+                        [0.0, 0.12, MAT_WOOD, 0.0],
                     );
                 }
                 // Lower cross-sill with dark trim seated cleanly proud on top (no coplanar z-fighting).
@@ -1624,13 +2065,13 @@ fn build_layer3_gameplay(
                     Vec3::new(gate.x - hw - 0.14, gap_bottom - 0.24, z_back - 0.26),
                     Vec3::new(gate.x + hw + 0.14, gap_bottom - 0.07, z_front + 0.26),
                     torii_c,
-                    [0.0, 0.12, 0.0, 0.0],
+                    [0.0, 0.12, MAT_WOOD, 0.0],
                 );
                 op.box_3d(
                     Vec3::new(gate.x - hw - 0.18, gap_bottom - 0.07, z_back - 0.30),
                     Vec3::new(gate.x + hw + 0.18, gap_bottom, z_front + 0.30),
                     cap_c,
-                    [0.0, 0.12, 0.0, 0.0],
+                    [0.0, 0.12, MAT_WOOD, 0.0],
                 );
             }
 
@@ -1645,7 +2086,7 @@ fn build_layer3_gameplay(
                         hw * 0.74,
                         16,
                         torii_c,
-                        [0.0, 0.12, 0.0, 0.0],
+                        [0.0, 0.12, MAT_WOOD, 0.0],
                     );
                 }
                 // Lower edge marker beam with dark trim seated cleanly proud underneath (no coplanar z-fighting).
@@ -1653,13 +2094,13 @@ fn build_layer3_gameplay(
                     Vec3::new(gate.x - hw - 0.26, gap_top, z_back - 0.36),
                     Vec3::new(gate.x + hw + 0.26, gap_top + 0.07, z_front + 0.36),
                     cap_c,
-                    [0.0, 0.12, 0.0, 0.0],
+                    [0.0, 0.12, MAT_WOOD, 0.0],
                 );
                 op.box_3d(
                     Vec3::new(gate.x - hw - 0.24, gap_top + 0.07, z_back - 0.34),
                     Vec3::new(gate.x + hw + 0.24, gap_top + 0.22, z_front + 0.34),
                     torii_c,
-                    [0.0, 0.12, 0.0, 0.0],
+                    [0.0, 0.12, MAT_WOOD, 0.0],
                 );
                 // Gracefully arched upturned multi-segment *kasagi* & dark *shimaki* cap with smooth normals & beveled ends.
                 let segs = 12usize;
@@ -1676,7 +2117,7 @@ fn build_layer3_gameplay(
                     let dz = (((t + eps).min(1.0) - (t - eps).max(0.0)).max(1e-4)) * span_z;
                     Vec3::new(0.0, sign_y, -sign_y * (dl / dz)).normalize()
                 };
-                let mat_t = [0.0, 0.12, 0.0, 0.0];
+                let mat_t = [0.0, 0.12, MAT_WOOD, 0.0];
                 for s in 0..segs {
                     let t0 = s as f32 / segs as f32;
                     let t1 = (s + 1) as f32 / segs as f32;
@@ -1766,7 +2207,7 @@ fn build_layer3_gameplay(
         }
     }
 
-    // Subtle waterline contact foam collars & inverted pond reflections beneath Torii gates.
+    // Subtle waterline contact foam collars beneath Torii pillars (real planar reflection handles water mirroring).
     {
         let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
         let z_front = 0.85;
@@ -1777,7 +2218,6 @@ fn build_layer3_gameplay(
                 continue;
             }
             let gap_bottom = gate.gap_center_y - gate.gap_half_height;
-            let shimmer = (time_s * 1.6 + gate.id as f32 * 0.7).sin() * 0.04;
             if gap_bottom > WATER_Y {
                 let foam_c = tr.col(pal.water_foam, 0.28);
                 for z in [z_back, z_front] {
@@ -1787,23 +2227,9 @@ fn build_layer3_gameplay(
                         hw * 1.56,
                         14,
                         foam_c,
-                        [0.55, 0.08, 0.0, 0.0],
+                        [0.55, 0.08, MAT_DEFAULT, 0.0],
                     );
                 }
-            }
-            // Soft inverted vermilion Torii reflection shimmering on the pond surface.
-            let refl_in = tr.col(pal.torii, 0.18);
-            let refl_out = tr.col(pal.torii, 0.0);
-            for z in [z_back, z_front] {
-                tr.disc_xz(
-                    Vec3::new(gate.x + shimmer, WATER_Y + 0.015, z + 1.05),
-                    hw * 1.35,
-                    1.45,
-                    10,
-                    refl_in,
-                    refl_out,
-                    [0.5, 0.06, 0.0, 0.0],
-                );
             }
         }
     }
@@ -1854,7 +2280,7 @@ fn build_layer3_gameplay(
             let lantern_c = op.col(pal.lantern_body, 1.0);
             let rib_c = op.col(pal.torii_shadow, 1.0);
             let emissive = 0.55 + pal.lantern_glow * 0.45;
-            let rope_mat = [0.0, 0.10, 0.0, 0.0];
+            let rope_mat = [0.0, 0.10, MAT_WOOD, 0.0];
 
             // Gently curved suspension cord running continuously up past viewport top (`y = 18.0`).
             let p0 = top_hook;
@@ -1896,7 +2322,7 @@ fn build_layer3_gameplay(
                 &body_profile,
                 16,
                 lantern_c,
-                [emissive, 0.06, 0.0, 0.0],
+                [emissive, 0.06, MAT_PAPER, 0.0],
             );
 
             // Top & bottom dark wooden rims with smooth rounded profiles.
@@ -1923,12 +2349,18 @@ fn build_layer3_gameplay(
             ];
             for (ry, rr) in ribs {
                 let rib_profile = [(ry - 0.018, rr * 0.985), (ry, rr), (ry + 0.018, rr * 0.985)];
-                op.smooth_lathe(center, up, &rib_profile, 16, rib_c, [0.22, 0.06, 0.0, 0.0]);
+                op.smooth_lathe(
+                    center,
+                    up,
+                    &rib_profile,
+                    16,
+                    rib_c,
+                    [0.22, 0.06, MAT_PAPER, 0.0],
+                );
             }
         }
 
-        // Translucent warm amber halo (restrained soft glow, stronger at Sunset/Night)
-        // plus soft shimmering amber reflection on the pond surface below.
+        // Translucent warm amber halo (real planar reflection renders the pond glow).
         let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
         let halo_r = LANTERN_RADIUS * (2.6 + pal.night_factor * 1.4);
         let halo_in = tr.col(pal.light, pal.lantern_glow * 0.48);
@@ -1940,18 +2372,7 @@ fn build_layer3_gameplay(
             16,
             halo_in,
             halo_out,
-            [1.0, 0.0, 0.0, 0.0],
-        );
-        let shimmer = (time_s * 2.2 + lantern.id as f32 * 1.3).sin() * 0.07;
-        let refl_alpha = 0.15 + pal.lantern_glow * 0.06;
-        tr.disc_xz(
-            Vec3::new(center.x + shimmer, WATER_Y + 0.017, 0.85),
-            LANTERN_RADIUS * 1.9,
-            1.35,
-            12,
-            tr.col(pal.lantern_body, refl_alpha),
-            tr.col(pal.lantern_body, 0.0),
-            [0.95, 0.04, 0.0, 0.0],
+            [1.0, 0.0, MAT_DEFAULT, 0.0],
         );
     }
 
@@ -2062,8 +2483,254 @@ fn build_layer3_gameplay(
         }
     }
 
-    // 7. 3D Origami Paper Crane (with hinged left/right wings, crease contrast, & wetness shift).
+    // 7. Silky wingtip wind ribbons, clean-pass golden rings, droplets & drying steam puffs.
+    build_wing_trails(fx, pal, is_srgb, mesh);
+    build_flight_fx(fx, pal, is_srgb, mesh);
+
+    // 8. 3D Origami Paper Crane (with hinged left/right wings, crease contrast, & wetness shift).
     build_origami_crane(snapshot, pal, time_s, is_srgb, mesh);
+}
+
+fn build_wing_trails(
+    fx: &VisualEffects,
+    pal: &DioramaPalette,
+    is_srgb: bool,
+    mesh: &mut SceneMesh,
+) {
+    let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
+    let mat = [0.92, 0.04, MAT_DEFAULT, 0.0];
+    let trail_rgb = [
+        pal.light[0] * 0.72 + pal.crane_upper[0] * 0.28,
+        pal.light[1] * 0.72 + pal.crane_upper[1] * 0.28,
+        pal.light[2] * 0.72 + pal.crane_upper[2] * 0.28,
+    ];
+
+    for trail in [&fx.wing_trail_near, &fx.wing_trail_far] {
+        let len = trail.len();
+        if len < 2 {
+            continue;
+        }
+        for i in 0..(len - 1) {
+            let p0 = trail[i];
+            let p1 = trail[i + 1];
+            let t0 = i as f32 / (len - 1) as f32;
+            let t1 = (i + 1) as f32 / (len - 1) as f32;
+            let life0 = (1.0 - p0.age / p0.max_age).clamp(0.0, 1.0);
+            let life1 = (1.0 - p1.age / p1.max_age).clamp(0.0, 1.0);
+            // Taper smoothly to zero at both tail and tip so no hard caps ever show.
+            let env0 = (t0 * std::f32::consts::PI).sin().max(0.0) * life0;
+            let env1 = (t1 * std::f32::consts::PI).sin().max(0.0) * life1;
+
+            let dir = p1.pos.sub(p0.pos);
+            let seg_len = dir.length();
+            if seg_len < 1e-4 {
+                continue;
+            }
+            let side = dir
+                .scale(1.0 / seg_len)
+                .cross(Vec3::new(0.0, 0.25, 1.0))
+                .normalize();
+            let w0 = (0.022 + 0.068 * p0.intensity) * env0;
+            let w1 = (0.022 + 0.068 * p1.intensity) * env1;
+            let a0 = (0.14 + 0.34 * p0.intensity) * env0;
+            let a1 = (0.14 + 0.34 * p1.intensity) * env1;
+            let c0 = tr.col(trail_rgb, a0);
+            let c1 = tr.col(trail_rgb, a1);
+
+            tr.quad_grad_4(
+                p0.pos.sub(side.scale(w0)),
+                p1.pos.sub(side.scale(w1)),
+                p1.pos.add(side.scale(w1)),
+                p0.pos.add(side.scale(w0)),
+                [c0, c1, c1, c0],
+                mat,
+            );
+        }
+    }
+}
+
+fn build_flight_fx(fx: &VisualEffects, pal: &DioramaPalette, is_srgb: bool, mesh: &mut SceneMesh) {
+    let mut tr = MeshWriter::new(&mut mesh.translucent, is_srgb);
+
+    // Expanding golden air rings on clean Torii gate passes.
+    let gold_rgb = [
+        (pal.light[0] * 0.55 + 0.45 * 0.96).min(1.0),
+        (pal.light[1] * 0.55 + 0.45 * 0.80).min(1.0),
+        (pal.light[2] * 0.55 + 0.45 * 0.36).min(1.0),
+    ];
+    for ring in &fx.clean_rings {
+        let t = (ring.age / ring.max_age).clamp(0.0, 1.0);
+        let alpha = (1.0 - t) * (1.0 - t) * 0.72;
+        let radius = 0.55 + t * 2.1;
+        let thickness = 0.075 * (1.0 - t * 0.45);
+        tr.ring_xy(
+            Vec3::new(ring.x, ring.y, 0.12),
+            radius,
+            radius + thickness,
+            24,
+            tr.col(gold_rgb, alpha),
+            [0.95, 0.04, MAT_DEFAULT, 0.0],
+        );
+    }
+
+    // Glistening falling water droplets shed from wet crane wings.
+    let drop_rgb = [0.84, 0.90, 0.94];
+    for drop in &fx.droplets {
+        let t = (drop.age / drop.max_age).clamp(0.0, 1.0);
+        let alpha = (1.0 - t) * 0.74;
+        let center = Vec3::new(drop.x, drop.y, drop.z);
+        let half_w = Vec3::new(0.022, 0.0, 0.0);
+        let half_h = Vec3::new(drop.vx * 0.012, 0.068, 0.0);
+        tr.quad(
+            center.sub(half_w).sub(half_h),
+            center.add(half_w).sub(half_h),
+            center.add(half_w).add(half_h),
+            center.sub(half_w).add(half_h),
+            tr.col(drop_rgb, alpha),
+            [0.65, 0.04, MAT_DEFAULT, 0.0],
+        );
+    }
+
+    // Soft rising drying steam puffs above the crane.
+    let puff_fade = tr.col(pal.light, 0.0);
+    for puff in &fx.steam_puffs {
+        let t = (puff.age / puff.max_age).clamp(0.0, 1.0);
+        let alpha = (1.0 - t) * 0.36;
+        tr.disc_xy(
+            Vec3::new(puff.x, puff.y, puff.z),
+            puff.size,
+            puff.size * 0.82,
+            10,
+            tr.col(pal.light, alpha),
+            puff_fade,
+            [0.92, 0.06, MAT_DEFAULT, 0.0],
+        );
+    }
+}
+
+struct CraneWingKinematics {
+    hw: f32,
+    hh: f32,
+    sp: f32,
+    cp: f32,
+    sr: f32,
+    cr: f32,
+    origin_x: f32,
+    origin_y: f32,
+    dx1: f32,
+    dy1: f32,
+    dz1: f32,
+    dx2: f32,
+    dy2: f32,
+    dz2: f32,
+    dx3: f32,
+    dy3: f32,
+    dz3: f32,
+    neck_flex: f32,
+    tail_flex: f32,
+}
+
+impl CraneWingKinematics {
+    fn compute(crane: &CraneSnapshot, time_s: f32) -> Self {
+        let hw = CRANE_VISUAL_HALF_W * 1.58;
+        let hh = CRANE_VISUAL_HALF_H * 1.50;
+        let (sp, cp) = crane.pitch.sin_cos();
+        let roll = (crane.vy * 0.045).clamp(-0.20, 0.20);
+        let (sr, cr) = roll.sin_cos();
+
+        let dive_tuck = if crane.diving { 0.34 } else { 1.0 };
+        let flutter = if crane.stalling {
+            (time_s * 28.0).sin() * 0.36
+        } else {
+            0.0
+        };
+        let vy_trail = (-crane.vy * 0.075).clamp(-0.34, 0.34);
+        let a0 = (crane.wing_angle + 0.26) * dive_tuck + flutter;
+        let a1 = (crane.wing_angle - 0.28 + vy_trail * 0.65) * dive_tuck + flutter * 1.15;
+        let a2 = (crane.wing_angle - 0.55 + vy_trail) * dive_tuck + flutter * 1.32;
+
+        let (seg0, seg1, seg2) = if crane.diving {
+            (0.24_f32, 0.22_f32, 0.20_f32)
+        } else {
+            (0.46_f32, 0.44_f32, 0.38_f32)
+        };
+        let sweep_mul = if crane.diving { 1.65 } else { 1.0 };
+        let dihedral = if crane.diving { 0.03 } else { 0.08 };
+
+        let step_y = |a: f32, l: f32| a.sin() * l * 0.88 + dihedral * l;
+        let step_z = |a: f32, l: f32| a.cos().abs().max(0.42) * l * 0.92;
+
+        let dy1 = step_y(a0, seg0);
+        let dz1 = step_z(a0, seg0);
+        let dx1 = -hw * 0.09 * sweep_mul;
+
+        let dy2 = dy1 + step_y(a1, seg1);
+        let dz2 = dz1 + step_z(a1, seg1);
+        let dx2 = dx1 - hw * 0.14 * sweep_mul;
+
+        let dy3 = dy2 + step_y(a2, seg2);
+        let dz3 = dz2 + step_z(a2, seg2);
+        let dx3 = dx2 - hw * 0.22 * sweep_mul;
+
+        let neck_flex =
+            (crane.vy * 0.032).clamp(-0.14, 0.14) - (crane.wing_angle * 0.12).sin() * 0.04;
+        let tail_flex =
+            (-crane.vy * 0.048).clamp(-0.18, 0.18) + (crane.wing_angle * 0.14).sin() * 0.05;
+
+        Self {
+            hw,
+            hh,
+            sp,
+            cp,
+            sr,
+            cr,
+            origin_x: crane.x,
+            origin_y: crane.y,
+            dx1,
+            dy1,
+            dz1,
+            dx2,
+            dy2,
+            dz2,
+            dx3,
+            dy3,
+            dz3,
+            neck_flex,
+            tail_flex,
+        }
+    }
+
+    fn xform(&self, p: Vec3) -> Vec3 {
+        let ry = p.y * self.cr - p.z * self.sr;
+        let rz = p.y * self.sr + p.z * self.cr;
+        Vec3::new(
+            self.origin_x + p.x * self.cp - ry * self.sp,
+            self.origin_y + p.x * self.sp + ry * self.cp,
+            rz,
+        )
+    }
+
+    fn near_tip(&self) -> Vec3 {
+        self.xform(Vec3::new(
+            -self.hw * 0.14 + self.dx3,
+            self.hh * 0.24 + self.dy3,
+            0.20 + self.dz3,
+        ))
+    }
+
+    fn far_tip(&self) -> Vec3 {
+        self.xform(Vec3::new(
+            -self.hw * 0.14 + self.dx3,
+            self.hh * 0.24 + self.dy3,
+            -0.20 - self.dz3,
+        ))
+    }
+}
+
+/// Returns world-space `(near_tip, far_tip)` wingtip positions matching `build_origami_crane` exactly.
+pub fn crane_wingtip_positions(crane: &CraneSnapshot, time_s: f32) -> (Vec3, Vec3) {
+    let k = CraneWingKinematics::compute(crane, time_s);
+    (k.near_tip(), k.far_tip())
 }
 
 fn build_origami_crane(
@@ -2084,73 +2751,23 @@ fn build_origami_crane(
     let accent_c = op.col(wet_paper_rgb(pal.crane_accent, wet), 1.0);
     let crease_c = op.col(hex_to_srgb_rgb(SUMI_INK), 1.0);
 
-    // Subtle crisp material so paper facets catch directional sunlight sharply.
-    let paper_mat = [0.16, 0.0, 0.0, wet];
+    // Washi paper material with wetness encoded in `material.w`.
+    let paper_mat = [0.16, 0.0, MAT_PAPER, wet];
 
-    let hw = CRANE_VISUAL_HALF_W * 1.58;
-    let hh = CRANE_VISUAL_HALF_H * 1.50;
-    let (sp, cp) = crane.pitch.sin_cos();
-    let roll = (crane.vy * 0.045).clamp(-0.20, 0.20);
-    let (sr, cr) = roll.sin_cos();
-
-    // Local crane coords: +X nose/forward, +Y up, +Z toward viewer (left wing near, right wing far).
-    // Apply subtle aerodynamic bank/roll around forward X axis, then pitch around Z.
-    let xform = |p: Vec3| -> Vec3 {
-        let ry = p.y * cr - p.z * sr;
-        let rz = p.y * sr + p.z * cr;
-        Vec3::new(
-            crane.x + p.x * cp - ry * sp,
-            crane.y + p.x * sp + ry * cp,
-            rz,
-        )
-    };
-
-    // 3-segment wave-articulated origami wing kinematics with aerodynamic phase follow-through.
-    let dive_tuck = if crane.diving { 0.34 } else { 1.0 };
-    let flutter = if crane.stalling {
-        (time_s * 28.0).sin() * 0.36
-    } else {
-        0.0
-    };
-    let vy_trail = (-crane.vy * 0.075).clamp(-0.34, 0.34);
-    let a0 = (crane.wing_angle + 0.26) * dive_tuck + flutter;
-    let a1 = (crane.wing_angle - 0.28 + vy_trail * 0.65) * dive_tuck + flutter * 1.15;
-    let a2 = (crane.wing_angle - 0.55 + vy_trail) * dive_tuck + flutter * 1.32;
-
-    let (seg0, seg1, seg2) = if crane.diving {
-        (0.24_f32, 0.22_f32, 0.20_f32)
-    } else {
-        (0.46_f32, 0.44_f32, 0.38_f32)
-    };
-    let sweep_mul = if crane.diving { 1.65 } else { 1.0 };
-    let dihedral = if crane.diving { 0.03 } else { 0.08 };
-
-    let step_y = |a: f32, l: f32| a.sin() * l * 0.88 + dihedral * l;
-    let step_z = |a: f32, l: f32| a.cos().abs().max(0.42) * l * 0.92;
-
-    let dy1 = step_y(a0, seg0);
-    let dz1 = step_z(a0, seg0);
-    let dx1 = -hw * 0.09 * sweep_mul;
-
-    let dy2 = dy1 + step_y(a1, seg1);
-    let dz2 = dz1 + step_z(a1, seg1);
-    let dx2 = dx1 - hw * 0.14 * sweep_mul;
-
-    let dy3 = dy2 + step_y(a2, seg2);
-    let dz3 = dz2 + step_z(a2, seg2);
-    let dx3 = dx2 - hw * 0.22 * sweep_mul;
-
-    // Gentle springy tail/neck follow-through.
-    let neck_flex = (crane.vy * 0.032).clamp(-0.14, 0.14) - (crane.wing_angle * 0.12).sin() * 0.04;
-    let tail_flex = (-crane.vy * 0.048).clamp(-0.18, 0.18) + (crane.wing_angle * 0.14).sin() * 0.05;
+    let k = CraneWingKinematics::compute(crane, time_s);
+    let hw = k.hw;
+    let hh = k.hh;
+    let (dx1, dy1, dz1) = (k.dx1, k.dy1, k.dz1);
+    let (dx2, dy2, dz2) = (k.dx2, k.dy2, k.dz2);
+    let (neck_flex, tail_flex) = (k.neck_flex, k.tail_flex);
 
     // Core folded diamond body vertices.
-    let nose_base = xform(Vec3::new(hw * 0.58, hh * 0.08, 0.0));
-    let tail_base = xform(Vec3::new(-hw * 0.62, hh * 0.14, 0.0));
-    let dorsal = xform(Vec3::new(0.0, hh * 0.42, 0.0));
-    let belly = xform(Vec3::new(0.04, -hh * 0.48, 0.0));
-    let flank_near = xform(Vec3::new(0.0, hh * 0.02, 0.24));
-    let flank_far = xform(Vec3::new(0.0, hh * 0.02, -0.24));
+    let nose_base = k.xform(Vec3::new(hw * 0.58, hh * 0.08, 0.0));
+    let tail_base = k.xform(Vec3::new(-hw * 0.62, hh * 0.14, 0.0));
+    let dorsal = k.xform(Vec3::new(0.0, hh * 0.42, 0.0));
+    let belly = k.xform(Vec3::new(0.04, -hh * 0.48, 0.0));
+    let flank_near = k.xform(Vec3::new(0.0, hh * 0.02, 0.24));
+    let flank_far = k.xform(Vec3::new(0.0, hh * 0.02, -0.24));
 
     // Near side facets (+Z).
     op.tri(tail_base, dorsal, flank_near, upper_c, paper_mat);
@@ -2165,9 +2782,9 @@ fn build_origami_crane(
     op.tri(nose_base, flank_far, belly, far_c, paper_mat);
 
     // Elevated folded neck, head & vermilion beak/crown with subtle springy follow-through.
-    let neck_tip = xform(Vec3::new(hw * 0.96, hh * 0.68 + neck_flex, 0.0));
-    let head_back = xform(Vec3::new(hw * 0.80, hh * 0.78 + neck_flex, 0.0));
-    let beak_tip = xform(Vec3::new(hw * 1.32, hh * 0.52 + neck_flex * 1.25, 0.0));
+    let neck_tip = k.xform(Vec3::new(hw * 0.96, hh * 0.68 + neck_flex, 0.0));
+    let head_back = k.xform(Vec3::new(hw * 0.80, hh * 0.78 + neck_flex, 0.0));
+    let beak_tip = k.xform(Vec3::new(hw * 1.32, hh * 0.52 + neck_flex * 1.25, 0.0));
 
     op.tri(nose_base, neck_tip, flank_near, upper_c, paper_mat);
     op.tri(neck_tip, nose_base, flank_far, far_c, paper_mat);
@@ -2175,27 +2792,27 @@ fn build_origami_crane(
     op.tri(beak_tip, head_back, neck_tip, accent_c, paper_mat);
 
     // Sweeping origami tail fin with gentle springy follow-through.
-    let tail_tip = xform(Vec3::new(-hw * 1.38, hh * 0.76 + tail_flex * 1.3, 0.0));
-    let tail_mid = xform(Vec3::new(-hw * 0.92, hh * 0.10 + tail_flex * 0.4, 0.0));
+    let tail_tip = k.xform(Vec3::new(-hw * 1.38, hh * 0.76 + tail_flex * 1.3, 0.0));
+    let tail_mid = k.xform(Vec3::new(-hw * 0.92, hh * 0.10 + tail_flex * 0.4, 0.0));
     op.tri(tail_base, tail_mid, tail_tip, body_c, paper_mat);
     op.tri(tail_mid, tail_base, tail_tip, far_c, paper_mat);
 
     // Hinged near wing (+Z) — 3-segment wave-articulated origami fold (root -> mid -> tip).
-    let w0_f = xform(Vec3::new(hw * 0.36, hh * 0.12, 0.18));
-    let w0_b = xform(Vec3::new(-hw * 0.42, hh * 0.10, 0.16));
-    let w1_f = xform(Vec3::new(hw * 0.20 + dx1, hh * 0.16 + dy1, 0.18 + dz1));
-    let w1_b = xform(Vec3::new(
+    let w0_f = k.xform(Vec3::new(hw * 0.36, hh * 0.12, 0.18));
+    let w0_b = k.xform(Vec3::new(-hw * 0.42, hh * 0.10, 0.16));
+    let w1_f = k.xform(Vec3::new(hw * 0.20 + dx1, hh * 0.16 + dy1, 0.18 + dz1));
+    let w1_b = k.xform(Vec3::new(
         -hw * 0.38 + dx1,
         hh * 0.11 + dy1 * 0.88,
         0.16 + dz1 * 0.94,
     ));
-    let w2_f = xform(Vec3::new(hw * 0.02 + dx2, hh * 0.20 + dy2, 0.18 + dz2));
-    let w2_b = xform(Vec3::new(
+    let w2_f = k.xform(Vec3::new(hw * 0.02 + dx2, hh * 0.20 + dy2, 0.18 + dz2));
+    let w2_b = k.xform(Vec3::new(
         -hw * 0.30 + dx2,
         hh * 0.14 + dy2 * 0.92,
         0.16 + dz2 * 0.96,
     ));
-    let w_tip = xform(Vec3::new(-hw * 0.14 + dx3, hh * 0.24 + dy3, 0.20 + dz3));
+    let w_tip = k.near_tip();
 
     op.quad(w0_b, w0_f, w1_f, w1_b, upper_c, paper_mat);
     op.quad(w1_b, w0_b, w0_f, w1_f, body_c, paper_mat);
@@ -2205,21 +2822,21 @@ fn build_origami_crane(
     op.tri(w2_f, w2_b, w_tip, body_c, paper_mat);
 
     // Hinged far wing (-Z) — 3-segment wave-articulated origami fold.
-    let fw0_f = xform(Vec3::new(hw * 0.36, hh * 0.12, -0.18));
-    let fw0_b = xform(Vec3::new(-hw * 0.42, hh * 0.10, -0.16));
-    let fw1_f = xform(Vec3::new(hw * 0.20 + dx1, hh * 0.16 + dy1, -0.18 - dz1));
-    let fw1_b = xform(Vec3::new(
+    let fw0_f = k.xform(Vec3::new(hw * 0.36, hh * 0.12, -0.18));
+    let fw0_b = k.xform(Vec3::new(-hw * 0.42, hh * 0.10, -0.16));
+    let fw1_f = k.xform(Vec3::new(hw * 0.20 + dx1, hh * 0.16 + dy1, -0.18 - dz1));
+    let fw1_b = k.xform(Vec3::new(
         -hw * 0.38 + dx1,
         hh * 0.11 + dy1 * 0.88,
         -0.16 - dz1 * 0.94,
     ));
-    let fw2_f = xform(Vec3::new(hw * 0.02 + dx2, hh * 0.20 + dy2, -0.18 - dz2));
-    let fw2_b = xform(Vec3::new(
+    let fw2_f = k.xform(Vec3::new(hw * 0.02 + dx2, hh * 0.20 + dy2, -0.18 - dz2));
+    let fw2_b = k.xform(Vec3::new(
         -hw * 0.30 + dx2,
         hh * 0.14 + dy2 * 0.92,
         -0.16 - dz2 * 0.96,
     ));
-    let fw_tip = xform(Vec3::new(-hw * 0.14 + dx3, hh * 0.24 + dy3, -0.20 - dz3));
+    let fw_tip = k.far_tip();
 
     op.quad(fw0_f, fw0_b, fw1_b, fw1_f, far_c, paper_mat);
     op.quad(fw1_f, fw1_b, fw0_b, fw0_f, far_c, paper_mat);
@@ -2237,7 +2854,7 @@ fn build_origami_crane(
         0.016,
         4,
         crease_c,
-        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, MAT_PAPER, wet],
     );
     op.prism_segment(
         dorsal,
@@ -2246,11 +2863,35 @@ fn build_origami_crane(
         0.016,
         4,
         crease_c,
-        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, MAT_PAPER, wet],
     );
-    op.prism_segment(w0_f, w1_f, 0.012, 0.012, 4, crease_c, [0.0, 0.0, 0.0, 0.0]);
-    op.prism_segment(w1_f, w2_f, 0.012, 0.010, 4, crease_c, [0.0, 0.0, 0.0, 0.0]);
-    op.prism_segment(w2_f, w_tip, 0.010, 0.007, 4, crease_c, [0.0, 0.0, 0.0, 0.0]);
+    op.prism_segment(
+        w0_f,
+        w1_f,
+        0.012,
+        0.012,
+        4,
+        crease_c,
+        [0.0, 0.0, MAT_PAPER, wet],
+    );
+    op.prism_segment(
+        w1_f,
+        w2_f,
+        0.012,
+        0.010,
+        4,
+        crease_c,
+        [0.0, 0.0, MAT_PAPER, wet],
+    );
+    op.prism_segment(
+        w2_f,
+        w_tip,
+        0.010,
+        0.007,
+        4,
+        crease_c,
+        [0.0, 0.0, MAT_PAPER, wet],
+    );
 }
 
 fn build_layer5_foreground(
@@ -2293,7 +2934,7 @@ fn build_layer5_foreground(
                 0.24,
                 0.38,
                 stone_c,
-                [0.0, 0.08, 0.0, 0.0],
+                [0.0, 0.08, MAT_STONE, 0.0],
             );
             op.boulder(
                 Vec3::new(bx + 0.52, WATER_Y + 0.01, z + 0.14),
@@ -2301,7 +2942,7 @@ fn build_layer5_foreground(
                 0.16,
                 0.26,
                 stone_dark_c,
-                [0.0, 0.08, 0.0, 0.0],
+                [0.0, 0.08, MAT_STONE, 0.0],
             );
 
             // Graceful slender opaque reed blades rising organically from the stone cluster.
@@ -2324,14 +2965,14 @@ fn build_layer5_foreground(
                     mid.add(w1),
                     mid.sub(w1),
                     reed_c,
-                    [0.04, 0.08, 0.0, 0.0],
+                    [0.04, 0.08, MAT_FOLIAGE, 0.0],
                 );
                 op.tri(
                     mid.sub(w1),
                     mid.add(w1),
                     tip,
                     reed_tip_c,
-                    [0.04, 0.08, 0.0, 0.0],
+                    [0.04, 0.08, MAT_FOLIAGE, 0.0],
                 );
             }
         }
@@ -2402,34 +3043,59 @@ mod tests {
     use kaze_core::{GameMode, Simulation};
 
     #[test]
-    fn vertex3d_layout_is_56_bytes_and_aligned() {
+    fn vertex3d_and_ema_vertex_layouts_are_aligned() {
         assert_eq!(std::mem::size_of::<Vertex3D>(), 56);
         assert_eq!(std::mem::size_of::<Vertex3D>() % 4, 0);
+        assert_eq!(std::mem::size_of::<EmaVertex>(), 36);
+        assert_eq!(std::mem::size_of::<EmaVertex>() % 4, 0);
     }
 
     #[test]
-    fn diorama_mesh_builds_opaque_and_translucent_triangles_with_finite_values() {
+    fn diorama_mesh_builds_opaque_water_translucent_and_ema_faces() {
         let sim = Simulation::new(42, GameMode::Classic);
         let snap = sim.snapshot();
         let mut fx = VisualEffects::new(false);
         fx.reset(&snap);
         let rig = fx.camera_rig(1280, 720);
 
+        let markers = [EmaMarker {
+            gate_index: 1,
+            world_x: snap.crane.x + 6.42,
+            world_y: 6.2,
+            label: "Олена • 12".to_string(),
+            is_personal_best: true,
+        }];
+
         let mut mesh = SceneMesh::default();
-        build_diorama_mesh(&snap, &fx, &rig, &[], true, &mut mesh);
+        build_diorama_mesh(&snap, &fx, &rig, &markers, true, &mut mesh);
 
         assert!(
             !mesh.opaque.is_empty(),
             "opaque geometry should be non-empty"
         );
+        assert!(!mesh.water.is_empty(), "water geometry should be non-empty");
         assert!(
             !mesh.translucent.is_empty(),
             "translucent geometry should be non-empty"
         );
+        assert_eq!(mesh.ema_faces.len(), 1);
+        assert_eq!(mesh.ema_faces[0].label, "Олена • 12");
+        assert!(mesh.ema_faces[0].is_personal_best);
+        assert_eq!(mesh.ema_faces[0].vertices[0].uv, [0.0, 1.0]);
+        assert_eq!(mesh.ema_faces[0].vertices[1].uv, [1.0, 1.0]);
+        assert_eq!(mesh.ema_faces[0].vertices[2].uv, [1.0, 0.0]);
+        assert_eq!(mesh.ema_faces[0].vertices[5].uv, [0.0, 0.0]);
+
         assert_eq!(mesh.opaque.len() % 3, 0);
+        assert_eq!(mesh.water.len() % 3, 0);
         assert_eq!(mesh.translucent.len() % 3, 0);
 
-        for v in mesh.opaque.iter().chain(mesh.translucent.iter()) {
+        for v in mesh
+            .opaque
+            .iter()
+            .chain(mesh.water.iter())
+            .chain(mesh.translucent.iter())
+        {
             assert!(v.pos.iter().all(|c| c.is_finite()));
             assert!(v.normal.iter().all(|c| c.is_finite()));
             assert!(v
@@ -2438,10 +3104,13 @@ mod tests {
                 .all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
             assert!(v.material.iter().all(|c| c.is_finite()));
         }
+
+        mesh.clear();
+        assert!(mesh.is_empty());
     }
 
     #[test]
-    fn water_extends_for_portrait_and_midground_architecture_is_grounded() {
+    fn water_lives_in_dedicated_buffer_and_extends_for_portrait() {
         let sim = Simulation::new(42, GameMode::Classic);
         let snap = sim.snapshot();
         let mut fx = VisualEffects::new(false);
@@ -2451,16 +3120,52 @@ mod tests {
         let mut mesh = SceneMesh::default();
         build_diorama_mesh(&snap, &fx, &rig, &[], true, &mut mesh);
 
+        assert!(
+            mesh.opaque
+                .iter()
+                .all(|v| (v.material[2] - MAT_WATER).abs() > 0.25),
+            "opaque buffer must contain zero MAT_WATER vertices"
+        );
         let max_water_z = mesh
-            .opaque
+            .water
             .iter()
-            .filter(|v| v.material[2] > 0.5)
+            .filter(|v| (v.material[2] - MAT_WATER).abs() < 0.25)
             .map(|v| v.pos[2])
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(
             max_water_z >= 20.0,
             "pond water must extend past z=20 for portrait framing, got {max_water_z}"
         );
+    }
+
+    #[test]
+    fn crane_wingtip_positions_match_mesh_and_stay_symmetric() {
+        let sim = Simulation::new(7, GameMode::Classic);
+        let mut snap = sim.snapshot();
+        snap.crane.vy = 0.0;
+        snap.crane.wing_angle = 0.28;
+
+        let (near_tip, far_tip) = crane_wingtip_positions(&snap.crane, 0.0);
+        assert!((near_tip.z + far_tip.z).abs() < 1e-5);
+        assert!((near_tip.x - far_tip.x).abs() < 1e-5);
+        assert!((near_tip.y - far_tip.y).abs() < 1e-5);
+        assert!(near_tip.z > 0.0 && far_tip.z < 0.0);
+
+        let pal = DioramaPalette::day();
+        let mut mesh = SceneMesh::default();
+        build_origami_crane(&snap, &pal, 0.0, false, &mut mesh);
+
+        let matches_tip = |tip: Vec3| {
+            mesh.opaque
+                .iter()
+                .any(|v| Vec3::from_array(v.pos).sub(tip).length() < 1e-5)
+        };
+        assert!(matches_tip(near_tip), "near wingtip must match mesh vertex");
+        assert!(matches_tip(far_tip), "far wingtip must match mesh vertex");
+        assert!(mesh
+            .opaque
+            .iter()
+            .all(|v| (v.material[2] - MAT_PAPER).abs() < 1e-4));
     }
 
     #[test]
@@ -2526,12 +3231,15 @@ mod tests {
         let mut mesh = SceneMesh::default();
         build_diorama_mesh(&snap, &fx, &rig, &[], true, &mut mesh);
 
-        // Lantern cords sit near z=0.0 with fog_weight 0.10 and emissive 0.0.
+        // Lantern cords sit near z=0.0 with fog_weight 0.10, emissive 0.0, and MAT_WOOD.
         let max_cord_y = mesh
             .opaque
             .iter()
             .filter(|v| {
-                v.material[0] == 0.0 && (v.material[1] - 0.10).abs() < 1e-4 && v.pos[2].abs() < 0.1
+                v.material[0] == 0.0
+                    && (v.material[1] - 0.10).abs() < 1e-4
+                    && (v.material[2] - MAT_WOOD).abs() < 1e-4
+                    && v.pos[2].abs() < 0.1
             })
             .map(|v| v.pos[1])
             .fold(f32::NEG_INFINITY, f32::max);

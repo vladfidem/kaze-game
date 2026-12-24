@@ -23,22 +23,34 @@ pub enum GameMode {
     Zen,
 }
 
+pub const GATES_PER_DAY_PHASE: u32 = 20;
+pub const DAY_CYCLE_GATES: u32 = GATES_PER_DAY_PHASE * 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DayPhase {
     #[default]
-    DawnMist,
-    AutumnSunset,
-    LanternFestival,
+    Day,
+    Sunset,
+    Night,
+    Dawn,
 }
 
 impl DayPhase {
     pub const fn from_gates(gates_passed: u32) -> Self {
-        if gates_passed >= 45 {
-            Self::LanternFestival
-        } else if gates_passed >= 20 {
-            Self::AutumnSunset
-        } else {
-            Self::DawnMist
+        match (gates_passed % DAY_CYCLE_GATES) / GATES_PER_DAY_PHASE {
+            0 => Self::Day,
+            1 => Self::Sunset,
+            2 => Self::Night,
+            _ => Self::Dawn,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Sunset => "sunset",
+            Self::Night => "night",
+            Self::Dawn => "dawn",
         }
     }
 }
