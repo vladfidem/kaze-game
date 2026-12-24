@@ -83,6 +83,15 @@ class InMemoryD1 implements D1DatabaseLike {
           if (b.clean_gates !== a.clean_gates) return b.clean_gates - a.clean_gates;
           return a.created_at.localeCompare(b.created_at);
         });
+        if (normalized.includes("PARTITION BY LOWER(PLAYER_NAME)") && normalized.includes("WHERE RN = 1")) {
+          const seen = new Set<string>();
+          filtered = filtered.filter((r) => {
+            const key = r.player_name.toLowerCase();
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+        }
         const results = filtered.slice(0, 10).map((r) => ({
           player_name: r.player_name,
           score: r.score,
@@ -487,6 +496,60 @@ describe("kaze-leaderboard worker", () => {
     const dailyTieBody = (await dailyTieRes.json()) as { entries: LeaderboardEntryRow[] };
     assert.equal(dailyTieBody.entries[0].player_name, "CleanTie");
     assert.equal(dailyTieBody.entries[1].player_name, "Daily12");
+  });
+
+  it("keeps only each player's single best score on daily and all-time leaderboards", async () => {
+    const db = new InMemoryD1();
+    let clock = Date.parse("2026-12-24T10:00:00.000Z");
+    const worker = createWorker({
+      now: () => clock,
+      rateLimit: { maxRequests: 50, windowMs: 60_000 },
+    });
+
+    const runs = [
+      { player_name: "Papoy", route_type: "daily", route_date: "2026-12-24", score: 1, clean_gates: 0, best_streak: 0 },
+      { player_name: "Papoy", route_type: "daily", route_date: "2026-12-24", score: 17, clean_gates: 9, best_streak: 6 },
+      { player_name: "papoy", route_type: "daily", route_date: "2026-12-24", score: 13, clean_gates: 5, best_streak: 4 },
+      { player_name: "Олена", route_type: "daily", route_date: "2026-12-24", score: 10, clean_gates: 6, best_streak: 5 },
+      { player_name: "Papoy", route_type: "endless", route_date: null, score: 21, clean_gates: 12, best_streak: 8 },
+    ];
+
+    for (const r of runs) {
+      clock += 1000;
+      const res = await worker.fetch(
+        postJson(
+          "/runs",
+          makeValidRun({
+            ...r,
+            elapsed_ticks: Math.max(1, r.score) * 140,
+          }),
+        ),
+        { DB: db },
+      );
+      assert.equal(res.status, 201);
+    }
+
+    const dailyRes = await worker.fetch(
+      new Request("https://kaze.example/leaderboard?mode=daily&date=2026-12-24"),
+      { DB: db },
+    );
+    const dailyBody = (await dailyRes.json()) as { entries: LeaderboardEntryRow[] };
+    assert.equal(dailyBody.entries.length, 2);
+    assert.equal(dailyBody.entries[0].player_name, "Papoy");
+    assert.equal(dailyBody.entries[0].score, 17);
+    assert.equal(dailyBody.entries[1].player_name, "Олена");
+    assert.equal(dailyBody.entries[1].score, 10);
+
+    const allRes = await worker.fetch(
+      new Request("https://kaze.example/leaderboard?mode=all"),
+      { DB: db },
+    );
+    const allBody = (await allRes.json()) as { entries: LeaderboardEntryRow[] };
+    assert.equal(allBody.entries.length, 2);
+    assert.equal(allBody.entries[0].player_name, "Papoy");
+    assert.equal(allBody.entries[0].score, 21);
+    assert.equal(allBody.entries[1].player_name, "Олена");
+    assert.equal(allBody.entries[1].score, 10);
   });
 
   it("handles bad routes, methods, malformed JSON, invalid leaderboard params, and DB errors", async () => {
