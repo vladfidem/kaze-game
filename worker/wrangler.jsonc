@@ -1,12 +1,12 @@
 {
-  "name": "kaze-leaderboard",
+  "name": "kaze",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-23",
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "kaze-leaderboard",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "2964942f-151e-433b-ae50-296373801644",
       "migrations_dir": "migrations"
     }
   ],

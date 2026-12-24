@@ -69,32 +69,12 @@ trunk build --release
 trunk serve
 ```
 
-## Deployment (Cloudflare Workers + D1 + Pages + GitHub Actions)
+## Live Deployment
 
-The game runs completely offline out of the box—if no API URL is configured, the leaderboard gracefully displays an offline notice.
+- **Web App (Cloudflare Pages):** https://kaze-game.pages.dev
+- **Leaderboard API (Cloudflare Workers + D1):** https://kaze.vladfidem.workers.dev
 
-### GitHub Actions CI/CD (`.github/workflows/ci-deploy.yml`)
-
-- **`check` job** runs on every push and pull request targeting `main` or `develop`: `cargo fmt`, `cargo clippy`, `cargo test`, `wasm32` check, `node --test worker/tests/worker.test.ts`, and `trunk build --release` (uploads `dist/` as the `kaze-dist` artifact).
-- **`deploy` job** runs on pushes to `main` after `check` succeeds. If Cloudflare secrets are not configured yet, it logs a notice and exits cleanly so CI stays green.
-
-Configure these in **GitHub Repository Settings → Secrets and variables → Actions**:
-
-| Name | Type | Required for deploy | Purpose |
-| --- | --- | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | Secret | Yes | Cloudflare API token with Workers Scripts, D1, and Pages edit permissions |
-| `CLOUDFLARE_ACCOUNT_ID` | Secret | Yes | Your Cloudflare Account ID |
-| `KAZE_API_URL` | Variable | Optional | Deployed Worker origin (e.g. `https://kaze-leaderboard.<subdomain>.workers.dev`), injected into `<meta name="kaze-api-url">` at build time |
-
-### One-time Cloudflare setup
-
-1. Create the D1 database and update `d1_databases[0].database_id` in [worker/wrangler.jsonc](worker/wrangler.jsonc):
-   ```sh
-   cd worker
-   npx wrangler login
-   npx wrangler d1 create kaze-leaderboard
-   ```
-2. Once `database_id` is no longer the placeholder `00000000-0000-0000-0000-000000000000`, pushing to `main` automatically applies remote D1 migrations, deploys `worker/` via Wrangler, and deploys `dist/` to Cloudflare Pages (`kaze-game`).
+The game also runs completely offline out of the box—if the API is unreachable, the leaderboard gracefully displays an offline notice. Pushes to `main` are verified and deployed automatically via [.github/workflows/ci-deploy.yml](.github/workflows/ci-deploy.yml).
 
 For manual deployment commands and the native iOS/Android packaging checklist, see [docs/DEPLOY_AND_MOBILE.md](docs/DEPLOY_AND_MOBILE.md).
 
