@@ -106,6 +106,7 @@ body {
 #kaze-hud[data-phase="night"] .hud-score,
 #kaze-hud[data-phase="night"] .hud-meter-label,
 #kaze-hud[data-phase="night"] .hud-speed-val,
+#kaze-hud[data-phase="night"] .hud-distance-val,
 #kaze-hud[data-phase="night"] .hud-streak {
   color: #faf5ec;
   text-shadow: 0 1px 5px rgba(20, 29, 48, 0.65);
@@ -194,6 +195,13 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.hud-meters-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+}
+
 .hud-meter {
   display: flex;
   align-items: center;
@@ -208,12 +216,20 @@ body {
   letter-spacing: 0.01em;
 }
 
-.hud-speed-val {
+.hud-speed-val,
+.hud-distance-val {
   font-family: var(--kaze-font-display);
   font-size: 0.82rem;
   font-weight: 600;
   color: var(--kaze-ink);
+}
+
+.hud-speed-val {
   min-width: 1.9em;
+}
+
+.hud-distance-val {
+  white-space: nowrap;
 }
 
 .hud-flow-track {

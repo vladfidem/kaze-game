@@ -179,6 +179,8 @@ mod web {
         speed_label_el: Element,
         speed_val_el: Element,
         speed_fill_el: Element,
+        distance_label_el: Element,
+        distance_val_el: Element,
         wetness_wrap: Element,
         wetness_label_el: Element,
         wetness_fill_el: Element,
@@ -254,6 +256,8 @@ mod web {
             let speed_label_el = el(&doc, "hud-speed-label")?;
             let speed_val_el = el(&doc, "hud-speed-val")?;
             let speed_fill_el = el(&doc, "hud-speed-fill")?;
+            let distance_label_el = el(&doc, "hud-distance-label")?;
+            let distance_val_el = el(&doc, "hud-distance-val")?;
             let wetness_wrap = el(&doc, "hud-wetness-wrap")?;
             let wetness_label_el = el(&doc, "hud-wetness-label")?;
             let wetness_fill_el = el(&doc, "hud-wetness-fill")?;
@@ -499,6 +503,8 @@ mod web {
                 speed_label_el,
                 speed_val_el,
                 speed_fill_el,
+                distance_label_el,
+                distance_val_el,
                 wetness_wrap,
                 wetness_label_el,
                 wetness_fill_el,
@@ -694,11 +700,17 @@ mod web {
                 "data-crane-vx",
                 &format!("{:.3}", snapshot.crane.vx),
             );
+            let distance_m = if snapshot.stats.distance.is_finite() {
+                snapshot.stats.distance.max(0.0)
+            } else {
+                0.0
+            };
             set_attr(
                 &self.root,
                 "data-speed",
                 &format!("{:.3}", snapshot.crane.vx),
             );
+            set_attr(&self.root, "data-distance", &format!("{distance_m:.1}"));
             set_attr(
                 &self.root,
                 "data-wetness",
@@ -792,6 +804,12 @@ mod web {
                 &self.speed_fill_el,
                 "data-fast",
                 if is_fast { "true" } else { "false" },
+            );
+
+            set_text(&self.distance_label_el, s.distance_label);
+            set_text(
+                &self.distance_val_el,
+                &format_distance(snapshot.stats.distance),
             );
 
             set_text(&self.wetness_label_el, s.wetness_label);
@@ -970,3 +988,36 @@ mod native {
 pub use native::HudHandle;
 #[cfg(target_arch = "wasm32")]
 pub use web::HudHandle;
+
+pub fn format_distance(meters: f32) -> String {
+    let clamped = if meters.is_finite() {
+        meters.max(0.0)
+    } else {
+        0.0
+    };
+    if clamped >= 1000.0 {
+        format!("{:.2} km", clamped / 1000.0)
+    } else {
+        format!("{} m", clamped.round() as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_distance;
+
+    #[test]
+    fn format_distance_clamps_and_switches_to_km() {
+        assert_eq!(format_distance(-12.5), "0 m");
+        assert_eq!(format_distance(f32::NAN), "0 m");
+        assert_eq!(format_distance(f32::INFINITY), "0 m");
+        assert_eq!(format_distance(f32::NEG_INFINITY), "0 m");
+        assert_eq!(format_distance(0.0), "0 m");
+        assert_eq!(format_distance(42.4), "42 m");
+        assert_eq!(format_distance(42.6), "43 m");
+        assert_eq!(format_distance(999.4), "999 m");
+        assert_eq!(format_distance(1000.0), "1.00 km");
+        assert_eq!(format_distance(1234.5), "1.23 km");
+        assert_eq!(format_distance(4200.0), "4.20 km");
+    }
+}
