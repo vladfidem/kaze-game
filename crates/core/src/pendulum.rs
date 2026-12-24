@@ -1,12 +1,14 @@
 use crate::types::{BambooSnapshot, LanternSnapshot, FIXED_DT};
 
-const PENDULUM_GRAVITY: f32 = 9.8;
-const PENDULUM_DAMPING: f32 = 1.65;
-const PENDULUM_MAX_ANGLE: f32 = 0.95;
+const PENDULUM_GRAVITY: f32 = 13.5;
+const PENDULUM_DAMPING: f32 = 0.95;
+const PENDULUM_MAX_ANGLE: f32 = 1.18;
+const PENDULUM_RESTITUTION: f32 = 0.38;
 
-const BAMBOO_STIFFNESS: f32 = 16.0;
-const BAMBOO_DAMPING: f32 = 3.2;
-const BAMBOO_MAX_SWAY: f32 = 0.45;
+const BAMBOO_STIFFNESS: f32 = 28.0;
+const BAMBOO_DAMPING: f32 = 2.0;
+const BAMBOO_MAX_SWAY: f32 = 0.62;
+const BAMBOO_RESTITUTION: f32 = 0.45;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LanternState {
@@ -47,8 +49,8 @@ impl LanternState {
         if dist_sq <= wake_radius * wake_radius {
             let dist = dist_sq.sqrt();
             let falloff = (1.0 - dist / wake_radius).clamp(0.0, 1.0);
-            let torque = (crane_vx * 0.55 - crane_vy * 0.25) * falloff / self.rope_len.max(0.5);
-            self.angular_vel = (self.angular_vel + torque * FIXED_DT * 14.0).clamp(-4.5, 4.5);
+            let torque = (crane_vx * 0.50 - crane_vy * 0.22) * falloff / self.rope_len.max(0.5);
+            self.angular_vel = (self.angular_vel + torque * FIXED_DT * 11.5).clamp(-5.0, 5.0);
         }
     }
 
@@ -56,12 +58,26 @@ impl LanternState {
         if self.brush_cooldown > 0 {
             self.brush_cooldown -= 1;
         }
-        let restoring = -(PENDULUM_GRAVITY / self.rope_len.max(0.5)) * self.angle.sin();
-        let wind_torque = (wind_x * 0.65) / self.rope_len.max(0.5);
+        let len = self.rope_len.max(0.5);
+        let restoring = -(PENDULUM_GRAVITY / len) * self.angle.sin();
+        let wind_torque = (wind_x * 0.55) / len;
         let angular_acc = restoring + wind_torque - self.angular_vel * PENDULUM_DAMPING;
         self.angular_vel += angular_acc * FIXED_DT;
-        self.angle = (self.angle + self.angular_vel * FIXED_DT)
-            .clamp(-PENDULUM_MAX_ANGLE, PENDULUM_MAX_ANGLE);
+
+        let next_angle = self.angle + self.angular_vel * FIXED_DT;
+        if next_angle > PENDULUM_MAX_ANGLE {
+            self.angle = PENDULUM_MAX_ANGLE;
+            if self.angular_vel > 0.0 {
+                self.angular_vel = -self.angular_vel * PENDULUM_RESTITUTION;
+            }
+        } else if next_angle < -PENDULUM_MAX_ANGLE {
+            self.angle = -PENDULUM_MAX_ANGLE;
+            if self.angular_vel < 0.0 {
+                self.angular_vel = -self.angular_vel * PENDULUM_RESTITUTION;
+            }
+        } else {
+            self.angle = next_angle;
+        }
     }
 
     pub fn snapshot(&self) -> LanternSnapshot {
@@ -108,11 +124,26 @@ impl BambooState {
     }
 
     pub fn step(&mut self, wind_x: f32) {
+        let height_factor = (3.2 / self.height.max(1.5)).clamp(0.75, 1.35);
+        let stiffness = BAMBOO_STIFFNESS * height_factor;
         let spring_acc =
-            -BAMBOO_STIFFNESS * self.sway_angle - BAMBOO_DAMPING * self.sway_vel + wind_x * 0.35;
+            -stiffness * self.sway_angle - BAMBOO_DAMPING * self.sway_vel + wind_x * 0.35;
         self.sway_vel += spring_acc * FIXED_DT;
-        self.sway_angle =
-            (self.sway_angle + self.sway_vel * FIXED_DT).clamp(-BAMBOO_MAX_SWAY, BAMBOO_MAX_SWAY);
+
+        let next_sway = self.sway_angle + self.sway_vel * FIXED_DT;
+        if next_sway > BAMBOO_MAX_SWAY {
+            self.sway_angle = BAMBOO_MAX_SWAY;
+            if self.sway_vel > 0.0 {
+                self.sway_vel = -self.sway_vel * BAMBOO_RESTITUTION;
+            }
+        } else if next_sway < -BAMBOO_MAX_SWAY {
+            self.sway_angle = -BAMBOO_MAX_SWAY;
+            if self.sway_vel < 0.0 {
+                self.sway_vel = -self.sway_vel * BAMBOO_RESTITUTION;
+            }
+        } else {
+            self.sway_angle = next_sway;
+        }
     }
 
     pub fn snapshot(&self) -> BambooSnapshot {

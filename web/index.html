@@ -88,7 +88,7 @@
             </div>
           </div>
 
-          <div id="hud-wetness-wrap" class="hud-meter hud-wetness" hidden>
+          <div id="hud-wetness-wrap" class="hud-meter hud-wetness" data-soaked="false" hidden>
             <span id="hud-wetness-label" class="hud-meter-label">Wetness</span>
             <div class="hud-flow-track">
               <div id="hud-wetness-fill" class="hud-flow-fill hud-wetness-fill" style="width: 0%"></div>
@@ -105,9 +105,12 @@
       <div id="hud-pause-overlay" class="hud-overlay hud-overlay-soft" hidden>
         <div class="ema-plaque" role="dialog" aria-modal="true" aria-labelledby="hud-pause-title">
           <h2 id="hud-pause-title" class="plaque-title">Paused</h2>
-          <div class="plaque-actions">
-            <button id="btn-resume" class="hud-btn hud-btn-primary" type="button">Resume</button>
-            <button id="btn-pause-restart" class="hud-btn" type="button">Fly again</button>
+          <div class="plaque-actions plaque-actions-stack">
+            <button id="btn-resume" class="hud-btn hud-btn-primary hud-btn-full" type="button">Resume</button>
+            <div class="plaque-actions-row">
+              <button id="btn-pause-restart" class="hud-btn" type="button">Fly again</button>
+              <button id="btn-leaderboard" class="hud-btn" type="button">Board</button>
+            </div>
           </div>
 
           <div class="plaque-divider"></div>
@@ -120,7 +123,6 @@
                 Sound on
               </button>
               <button id="btn-lang" class="hud-btn hud-btn-quiet-surface" type="button">EN</button>
-              <button id="btn-leaderboard" class="hud-btn hud-btn-quiet-surface" type="button">Board</button>
             </div>
           </div>
         </div>
@@ -193,22 +195,24 @@
           <div class="lb-divider"></div>
 
           <h3 id="lb-stats-title" class="lb-section-title">Flight log</h3>
-          <div class="lb-stats-grid">
-            <div class="lb-stat-cell">
+          <div class="lb-stats-highlights">
+            <div class="lb-stat-cell lb-stat-highlight">
               <span id="lb-stat-all-label" class="stat-label">Best</span>
               <span id="lb-stat-all-val" class="lb-stat-val hud-num">0</span>
             </div>
-            <div class="lb-stat-cell">
+            <div class="lb-stat-cell lb-stat-highlight">
               <span id="lb-stat-daily-label" class="stat-label">Today</span>
               <span id="lb-stat-daily-val" class="lb-stat-val hud-num">0</span>
             </div>
+            <div class="lb-stat-cell lb-stat-highlight">
+              <span id="lb-stat-streak-label" class="stat-label">Best streak</span>
+              <span id="lb-stat-streak-val" class="lb-stat-val hud-num">0</span>
+            </div>
+          </div>
+          <div class="lb-stats-grid">
             <div class="lb-stat-cell">
               <span id="lb-stat-runs-label" class="stat-label">Flights</span>
               <span id="lb-stat-runs-val" class="lb-stat-val hud-num">0</span>
-            </div>
-            <div class="lb-stat-cell">
-              <span id="lb-stat-streak-label" class="stat-label">Best streak</span>
-              <span id="lb-stat-streak-val" class="lb-stat-val hud-num">0</span>
             </div>
             <div class="lb-stat-cell">
               <span id="lb-stat-distance-label" class="stat-label">Distance</span>
