@@ -11,8 +11,8 @@ pub use types::{
     BambooSnapshot, CraneSnapshot, DayPhase, GameMode, InputState, LanternSnapshot,
     MistZoneSnapshot, OnsenSnapshot, RunStats, SimConfig, SimEvent, ToriiGateSnapshot,
     WorldSnapshot, CEILING_Y, CRANE_HITBOX_HALF_H, CRANE_HITBOX_HALF_W, CRANE_VISUAL_HALF_H,
-    CRANE_VISUAL_HALF_W, FIXED_DT, GATE_PILLAR_HALF_W, LANTERN_RADIUS, WATER_SKIM_HEIGHT, WATER_Y,
-    WINDOW_AHEAD, WINDOW_BACK,
+    CRANE_VISUAL_HALF_W, FIXED_DT, GATE_PILLAR_HALF_W, LANTERN_RADIUS, SOAKED_WETNESS_THRESHOLD,
+    WATER_SKIM_HEIGHT, WATER_Y, WINDOW_AHEAD, WINDOW_BACK,
 };
 
 use physics::CraneState;
@@ -102,6 +102,7 @@ impl Simulation {
             &mut self.events,
         );
         let wetness_mass = physics::wetness_mass_multiplier(self.mode, self.wetness, &self.config);
+        let soaked = self.wetness >= SOAKED_WETNESS_THRESHOLD;
 
         let steep_water_hit = physics::step_crane(
             &mut self.crane,
@@ -109,6 +110,7 @@ impl Simulation {
             input,
             self.tick,
             wetness_mass,
+            soaked,
             self.wind_x,
             thermal_accel,
             &mut self.events,

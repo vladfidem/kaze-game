@@ -100,11 +100,13 @@ pub(crate) fn step_crane(
     input: InputState,
     tick: u64,
     wetness_mass: f32,
+    soaked: bool,
     wind_x: f32,
     thermal_accel: f32,
     events: &mut Vec<SimEvent>,
 ) -> bool {
     let dt = FIXED_DT;
+    let soaked_lift_mult = if soaked { 0.85 } else { 1.0 };
 
     // Dive transitions.
     if input.pressed && !crane.diving {
@@ -116,7 +118,8 @@ pub(crate) fn step_crane(
         crane.diving = false;
         let excess_vx = (crane.vx - config.cruise_vx).max(0.0);
         if excess_vx > 0.0 {
-            let swoop_boost = (excess_vx * config.swoop_lift_ratio) / wetness_mass;
+            let swoop_boost =
+                (excess_vx * config.swoop_lift_ratio * soaked_lift_mult) / wetness_mass;
             // Convert forward excess speed smoothly into upward lift and slightly bleed excess vx.
             crane.vy = (crane.vy.max(-1.0) + swoop_boost + 1.8).clamp(config.min_vy, config.max_vy);
             crane.vx = (crane.vx - excess_vx * 0.35).clamp(config.min_vx, config.max_vx);
@@ -125,7 +128,7 @@ pub(crate) fn step_crane(
     }
 
     if input.flap_triggered {
-        let lift = config.flap_impulse / wetness_mass;
+        let lift = (config.flap_impulse * soaked_lift_mult) / wetness_mass;
         let immediate = lift * 0.55;
         let remaining = lift - immediate;
         crane.vy = (crane.vy.max(0.0) * 0.25 + immediate).clamp(config.min_vy, config.max_vy);
@@ -158,6 +161,10 @@ pub(crate) fn step_crane(
     // Ambient horizontal breeze and vertical thermals (onsen steam / lantern updrafts).
     ax += wind_x * 0.55;
     ay += thermal_accel;
+    if soaked && !crane.diving {
+        // Waterlogged paper sags gently until dried by an onsen or lantern.
+        ay -= 0.75;
+    }
 
     // Water skim ground effect (0.05..=WATER_SKIM_HEIGHT above water).
     let was_skimming = crane.skimming;

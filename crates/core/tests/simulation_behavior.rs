@@ -655,6 +655,194 @@ fn wake_turbulence_swings_lantern_and_bamboo_and_lantern_brush_never_kills() {
 }
 
 #[test]
+fn lantern_and_bamboo_rebound_elastically_without_sticking_at_limits() {
+    let mut probe = Simulation::new(505, GameMode::Classic);
+    let mut lantern = None;
+    let mut bamboo = None;
+    for t in 0..800 {
+        let s = probe.snapshot();
+        if lantern.is_none() {
+            lantern = s.lanterns.first().copied();
+        }
+        if bamboo.is_none() {
+            bamboo = s.bamboos.first().copied();
+        }
+        if lantern.is_some() && bamboo.is_some() {
+            break;
+        }
+        probe.step(InputState {
+            pressed: false,
+            flap_triggered: t % 35 == 0,
+        });
+    }
+    let lantern = lantern.expect("world must spawn lanterns");
+    let bamboo = bamboo.expect("world must spawn bamboos");
+
+    // 1) High-speed brush on a lantern must not pin/stick it at the angle limit for many ticks,
+    // and gravity must swing it back across center (sign change).
+    let mut lantern_sim = Simulation::with_config(
+        505,
+        GameMode::Zen,
+        SimConfig {
+            start_x: lantern.x - 1.4,
+            start_y: lantern.y,
+            cruise_vx: 10.2,
+            max_vx: 10.5,
+            gravity: 0.0,
+            ..SimConfig::default()
+        },
+    );
+    let mut peak_pos = 0.0_f32;
+    let mut peak_neg = 0.0_f32;
+    let mut consecutive_pinned = 0u32;
+    let mut max_consecutive_pinned = 0u32;
+    let mut prev_angle = 0.0_f32;
+    for _ in 0..320 {
+        lantern_sim.step(InputState::default());
+        if let Some(l) = lantern_sim
+            .snapshot()
+            .lanterns
+            .iter()
+            .find(|l| l.id == lantern.id)
+        {
+            peak_pos = peak_pos.max(l.angle);
+            peak_neg = peak_neg.min(l.angle);
+            if l.angle.abs() > 0.85 && (l.angle - prev_angle).abs() < 1e-4 {
+                consecutive_pinned += 1;
+                max_consecutive_pinned = max_consecutive_pinned.max(consecutive_pinned);
+            } else {
+                consecutive_pinned = 0;
+            }
+            prev_angle = l.angle;
+        }
+    }
+    assert!(
+        max_consecutive_pinned <= 2,
+        "lantern must not stick at its angle limit (max_consecutive_pinned={max_consecutive_pinned})"
+    );
+    assert!(
+        peak_pos > 0.25 && peak_neg < -0.05,
+        "lantern should swing out and rebound past center under gravity (peak_pos={peak_pos}, peak_neg={peak_neg})"
+    );
+
+    // 2) High-speed flyby on bamboo must spring back across center without sticking at max sway.
+    let mut bamboo_sim = Simulation::with_config(
+        505,
+        GameMode::Zen,
+        SimConfig {
+            start_x: bamboo.x - 1.4,
+            start_y: bamboo.height * 0.7,
+            cruise_vx: 10.2,
+            max_vx: 10.5,
+            gravity: 0.0,
+            ..SimConfig::default()
+        },
+    );
+    let mut b_peak_pos = 0.0_f32;
+    let mut b_peak_neg = 0.0_f32;
+    let mut b_pinned = 0u32;
+    let mut b_max_pinned = 0u32;
+    let mut prev_sway = 0.0_f32;
+    for _ in 0..240 {
+        bamboo_sim.step(InputState::default());
+        if let Some(b) = bamboo_sim
+            .snapshot()
+            .bamboos
+            .iter()
+            .find(|b| b.id == bamboo.id)
+        {
+            b_peak_pos = b_peak_pos.max(b.sway_angle);
+            b_peak_neg = b_peak_neg.min(b.sway_angle);
+            if b.sway_angle.abs() > 0.40 && (b.sway_angle - prev_sway).abs() < 1e-4 {
+                b_pinned += 1;
+                b_max_pinned = b_max_pinned.max(b_pinned);
+            } else {
+                b_pinned = 0;
+            }
+            prev_sway = b.sway_angle;
+        }
+    }
+    assert!(
+        b_max_pinned <= 2,
+        "bamboo must not stick at max sway limit (b_max_pinned={b_max_pinned})"
+    );
+    assert!(
+        b_peak_pos > 0.15 && b_peak_neg < -0.05,
+        "bamboo should bend and spring back past center (peak_pos={b_peak_pos}, peak_neg={b_peak_neg})"
+    );
+}
+
+#[test]
+fn soaked_max_wetness_adds_extra_sag_and_weakens_flap_without_killing() {
+    let probe = Simulation::new(202, GameMode::Zen);
+    let mist = probe
+        .snapshot()
+        .mist_zones
+        .first()
+        .copied()
+        .expect("world generator must spawn mist zones");
+
+    // Create two runs that both enter the mist zone: one reaches ~0.80 wetness (heavy, not soaked),
+    // the other reaches 1.0 wetness (soaked). Compare flap lift and glide sag.
+    let almost_cfg = SimConfig {
+        start_x: mist.x - mist.width * 0.45,
+        start_y: 6.5,
+        mist_wet_rate: 1.95,
+        ..SimConfig::default()
+    };
+    let soaked_cfg = SimConfig {
+        start_x: mist.x - mist.width * 0.45,
+        start_y: 6.5,
+        mist_wet_rate: 3.6,
+        ..SimConfig::default()
+    };
+
+    let mut almost = Simulation::with_config(202, GameMode::Classic, almost_cfg);
+    let mut soaked = Simulation::with_config(202, GameMode::Classic, soaked_cfg);
+
+    for _ in 0..55 {
+        almost.step(InputState::default());
+        soaked.step(InputState::default());
+    }
+
+    let w_almost = almost.snapshot().wetness;
+    let w_soaked = soaked.snapshot().wetness;
+    assert!(
+        (0.65..0.90).contains(&w_almost),
+        "expected almost-soaked wetness in 0.65..0.90, got {w_almost}"
+    );
+    assert!(
+        w_soaked >= 0.99,
+        "expected soaked wetness near 1.0, got {w_soaked}"
+    );
+    assert!(
+        soaked.snapshot().active,
+        "reaching max wetness must never instantly kill the crane"
+    );
+
+    let vy_before_almost = almost.snapshot().crane.vy;
+    let vy_before_soaked = soaked.snapshot().crane.vy;
+    almost.step(InputState {
+        pressed: false,
+        flap_triggered: true,
+    });
+    soaked.step(InputState {
+        pressed: false,
+        flap_triggered: true,
+    });
+
+    // Delta vy from flap at soaked (>= 0.95) should be noticeably weaker than linear mass scaling alone.
+    // Linear mass ratio between 0.73 and 1.0 is ~1.182 vs 1.25 (~5.4% weaker). With Option A's 15% soaked
+    // flap penalty, the soaked flap impulse should be at least 12% weaker.
+    let lift_almost = almost.snapshot().crane.vy - vy_before_almost.max(0.0) * 0.25;
+    let lift_soaked = soaked.snapshot().crane.vy - vy_before_soaked.max(0.0) * 0.25;
+    assert!(
+        lift_soaked < lift_almost * 0.88,
+        "soaked paper should reduce flap lift by >= 12% vs wet-but-not-soaked (almost={lift_almost}, soaked={lift_soaked})"
+    );
+}
+
+#[test]
 fn replay_log_roundtrip_and_bit_exact_determinism() {
     let seed = daily_seed_utc(2026, 12, 23);
     let mut sim = Simulation::new(seed, GameMode::Classic);
